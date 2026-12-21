@@ -6,7 +6,9 @@
 // the RAM tier for memory; on Windows, where the pack is also mapped, that is the tier's choice (see open). A file
 // system that refuses unbuffered reads is read through the file cache instead. A blob that names where a mapping of the
 // file holds its bytes (`cached`) is copied from there, a piece at a time, where the file cache already holds them: an
-// expert the CPU just read through the mapping is then not read from the disk a second time.
+// expert the CPU just read through the mapping is then not read from the disk a second time. With `set_give_back`,
+// the file's pages of a landed batch go back to the OS, so the cache's copy of a blob a place now holds does not keep
+// memory from the blobs no place holds.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
@@ -45,6 +47,10 @@ public:
     /// Whether the reads go around the file cache: on Windows only when opened with `mapped_elsewhere` false (the reads
     /// are asynchronous either way); a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
+    /// Once a batch has landed (after `wait` returns), the reader asks the OS to let go of its blobs' pages: the
+    /// mapping's (`cached`, platform::drop_mapped_view) and the file cache's (platform::advise_dontneed). For places that
+    /// keep the bytes; a hint, so a blob read again later is read from the file. Set before the first `start`.
+    void set_give_back(bool on) { give_back_ = on; }
 
     /// Starts reading `blobs` (the previous batch was waited for). Their destinations stay untouched by the caller until `wait`.
     void start(const std::vector<Blob>& blobs);
@@ -77,6 +83,7 @@ private:
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
     bool read_buffered(const std::vector<Blob>& blobs);
+    void give_back(const std::vector<Blob>& blobs) const;
 
     platform::DirectFile direct_;
     int fd_ = -1;
@@ -88,6 +95,8 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::vector<Blob> batch_;
+    std::vector<Blob> landed_blobs_;   ///< the reader's copy of a landed batch, for give_back after the caller is told
+    bool give_back_ = false;
     bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
     bool started_ = false;        ///< caller side: a batch is out
 };

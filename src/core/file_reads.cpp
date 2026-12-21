@@ -90,10 +90,26 @@ void FileReads::run() {
             for (const Blob& b : batch_) bytes += b.bytes;
             landed_.fetch_add(bytes, std::memory_order_relaxed);
         }
+        const bool give = ok && give_back_;
+        if (give) landed_blobs_ = batch_;   // the caller may start the next batch once told
         lk.lock();
         ok_ = ok;
         done_ = true;
         cv_.notify_all();
+        if (give) {   // off the caller's wait: the places hold the bytes already
+            lk.unlock();
+            give_back(landed_blobs_);
+            lk.lock();
+        }
+    }
+}
+
+void FileReads::give_back(const std::vector<Blob>& blobs) const {
+    // the cache keeps a page a process still maps, so the mapping lets go of it first
+    for (const Blob& b : blobs) {
+        if (b.bytes == 0) continue;   // advise_dontneed reads 0 as the rest of the file
+        if (b.cached) (void) platform::drop_mapped_view(b.cached, b.bytes, 0, b.bytes);
+        platform::advise_dontneed(fd_, b.off, b.bytes);
     }
 }
 

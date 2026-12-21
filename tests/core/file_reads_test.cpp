@@ -125,6 +125,50 @@ int main() {
         std::remove(hpath.c_str());
     }
 
+    // set_give_back: once a batch has landed, its blobs' pages leave memory, and a reader without it leaves them. A sparse
+    // file's hole read through a mapping sits in the file cache like any page read (where the OS answers residency).
+    {
+        const std::string gpath = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_give.bin";
+        {
+            std::FILE* f = std::fopen(gpath.c_str(), "wb");   // an 8 MiB hole, then one byte
+            CHECK(f && std::fseek(f, 8l << 20, SEEK_SET) == 0 && std::fputc(1, f) == 1);
+            if (f) std::fclose(f);
+        }
+        const int gfd = basalt::platform::open_fd_utf8(gpath);
+        std::optional<basalt::platform::MappedFile> view = basalt::platform::MappedFile::open_ro(gpath, &err);
+        CHECK(gfd >= 0 && view.has_value());
+        const uint64_t goff = 1u << 20, glen = 3u << 20;
+        for (const bool give : {false, true}) {
+            if (gfd < 0 || !view) break;
+            const uint8_t* at = view->data() + goff;
+            unsigned sum = 0;
+            for (uint64_t i = 0; i < glen; i += 4096) sum += at[i];   // read in: the hole reads as zeros
+            CHECK(sum == 0);
+            if (!basalt::platform::pages_resident(at, glen)) {
+                std::printf("file_reads_test: no residency answer for a read hole; the give-back case is SKIPPED\n");
+                break;
+            }
+            FileReads g;
+            CHECK(g.open(gpath, gfd, err));
+            g.set_give_back(give);
+            std::vector<uint8_t> got(glen, 0xff);
+            g.start({{goff, glen, got.data(), at}});
+            CHECK(g.wait(err));
+            g.start({});   // one batch after another: this one ends after the last one gave its pages back
+            CHECK(g.wait(err));
+            bool zeros = true;
+            for (uint8_t b : got) zeros = zeros && b == 0;
+            CHECK(zeros);
+            const bool kept = basalt::platform::pages_resident(at, glen);
+            CHECK(kept == !give);
+            std::printf("file_reads_test: %s give-back, a landed blob's pages %s\n", give ? "with" : "without",
+                        kept ? "stayed in memory" : "went back to the OS");
+        }
+        view.reset();
+        if (gfd >= 0) basalt::platform::close_fd(gfd);
+        std::remove(gpath.c_str());
+    }
+
     // the direct path: 4096-aligned offsets, lengths and destinations land in place, no staging copy
     const std::string apath = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_aligned.bin";
     constexpr size_t kABytes = 6u << 20;   // a whole number of pages: every blob can go direct
