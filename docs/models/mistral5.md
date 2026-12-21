@@ -83,9 +83,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using. The pool computes the file tier's experts from the
-  pack's mapping. After the window, each of them takes a place in the RAM tier: the pieces the file cache still holds
-  are copied from it, the rest read around the cache, so an expert the pool just read is not read from the disk again.
-  The TIER line gives the share copied from the cache.
+  pack's mapping; as a layer's rows reach it, the routed ones are asked of the OS whole, on a thread of their own, so
+  they arrive in large reads instead of a page window at a time. After the window, each of them takes a place in the
+  RAM tier: the pieces the file cache still holds are copied from it, the rest read around the cache, so an expert the
+  pool just read is not read from the disk again. The TIER line gives the share copied from the cache.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. Experts only the pack holds (the file tier) are read from it in batches of

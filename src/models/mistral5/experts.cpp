@@ -2,6 +2,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/experts_learn.hpp"
 
+#include "basalt/core/read_ahead.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -40,6 +41,11 @@ struct TierExperts::Impl {
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
+    std::vector<uint8_t> in_file;        // [layer * n_expert + e] only the pack holds it: `blob` is its mapping
+    // the routed experts only the pack holds, asked of the OS as a layer's visit starts (null: the pack holds none alone)
+    std::unique_ptr<core::ReadAhead> ahead;
+    std::vector<const void*> ahead_at;   // [pairs]
+    std::vector<uint64_t> ahead_bytes;   // [pairs]
     bool tables = false;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
     // addresses, which change only where slots are lent or taken back, and the code that does that rebuilds (prompt_begin)
@@ -119,6 +125,19 @@ struct TierExperts::Impl {
     void run(int layer, int rows, bool peer_only) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
+        if (ahead && !peer_only) {   // the pool reads these from the file below: their reads go out now, whole
+            int na = 0;
+            for (int p = 0; p < n; ++p) {
+                const int e = ids_m[p];
+                if (e < 0 || e >= n_expert || !in_file[base + e]) continue;
+                bool seen = false;
+                for (int j = 0; j < na && !seen; ++j) seen = ahead_at[(size_t) j] == blob[base + e];
+                if (seen) continue;
+                ahead_at[(size_t) na] = blob[base + e];
+                ahead_bytes[(size_t) na++] = tier->blob_bytes(layer, e);
+            }
+            if (na) ahead->ask(ahead_at.data(), ahead_bytes.data(), (size_t) na);
+        }
         // the second card's pairs first: it computes them from the same rows while the pool does the RAM ones
         core::PeerExperts* peer = tier->peer_for(layer);
         bool peer_on = false;
@@ -239,6 +258,7 @@ struct TierExperts::Impl {
                 changed = changed || h_tab[tab_n() + base + e] != r;
                 h_tab[tab_n() + base + e] = r;
                 blob[base + e] = hb;
+                in_file[base + e] = hb && !s.dev && !s.peer && !s.pinned;
             }
         }
         if (pd && !pd->push(stream, stream == nullptr, err)) return false;
@@ -374,6 +394,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     kernels::native_expert_gateless(p.layout, g.clamp);
     p.blob.assign(tab_n, nullptr);
+    p.in_file.assign(tab_n, 0);
+    if (tier.file_homes() > 0) {
+        p.ahead = std::make_unique<core::ReadAhead>();
+        p.ahead_at.assign((size_t) p.pairs, nullptr);
+        p.ahead_bytes.assign((size_t) p.pairs, 0);
+    }
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
