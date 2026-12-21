@@ -85,7 +85,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   routing to can replace cached copies of experts it stopped using.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
-  otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
+  otherwise through a page-locked host buffer. Experts only the pack holds (the file tier) are read from it in batches of
+  16 into two page-locked buffers of about 53.5 MB each (Nano), kept for the session, one filling while the other's copies run; on
+  Linux the reads go around the file cache where the file system allows it. If those buffers cannot be allocated or a read
+  fails, the experts are copied from the pack's mapping, which faults it in a page at a time. The bytes are the same either
+  way. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.

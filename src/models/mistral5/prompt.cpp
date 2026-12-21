@@ -11,6 +11,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -32,6 +33,12 @@ constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
+// The experts read from the pack sit this far apart in a pinned buffer: aligned, so a read can land without a staging copy.
+uint64_t file_stride(uint64_t slot) {
+    const uint64_t a = platform::DirectFile::alignment();
+    return (slot + a - 1) / a * a;
+}
+
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
 
@@ -52,6 +59,7 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 
 PromptPath::~PromptPath() {
     free_all();
+    pack_reads_.close();   // after free_all: no copy from its buffers is left on copy_
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
@@ -385,7 +393,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     const uint64_t untouched = protect ? loan : bufs_.left;
-    int reused = 0, ready = 0;
+    int reused = 0, ready = 0, from_pack = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
@@ -401,6 +409,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
+                if (x.host && !src.peer && !src.pinned) {   // only the pack holds it: `host` is its mapping
+                    x.file = true;
+                    x.off = tier->file_offset(l, e);
+                    ++from_pack;
+                }
                 if (!x.host) {   // a second card's home
                     if (!src.peer || nb >= bounce_.n) {
                         free_all();
@@ -447,6 +460,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (reused)
         basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
                           (unsigned long long) (untouched >> 20));
+    // The experts only the pack holds go through pinned buffers in batches. If those cannot open, they are copied from the
+    // pack's mapping as before: the same bytes, only slower.
+    file_reads_ = false;
+    if (from_pack > 0) {
+        std::string why;
+        if (pack_reads_.open(m_.flags().paths.front(), m_.fd(), file_stride(slot), kFileExperts, why)) {
+            file_reads_ = true;
+            basalt::log::info("basalt mistral5", "prompt path: %d experts read from the pack in batches of %d (%s)", from_pack,
+                              kFileExperts, pack_reads_.unbuffered() ? "around the file cache" : "through the file cache");
+        } else {
+            basalt::log::warn("basalt mistral5", "prompt path: %d experts copied from the pack's mapping (%s)", from_pack,
+                              why.c_str());
+        }
+    }
     cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     if (cudaStreamSynchronize(st) != cudaSuccess) {
@@ -536,6 +563,8 @@ void PromptPath::issue(int l, int rows) {
             x.ready = false;
         } else if (x.batch) {
             queue(b, x);
+        } else if (x.file && file_reads_) {   // read from the pack below, once the batched copies are queued
+            file_copies_.push_back({x.off, x.bytes, staging_ + ((size_t) b * stage_n_ + x.k) * slot});
         } else {
             uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
             cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
@@ -553,6 +582,7 @@ void PromptPath::issue(int l, int rows) {
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
+    if (!file_copies_.empty()) file_from_pack(l, b);   // the batched copies above run while the pack is read
     if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
         for (const Staged& x : ram_[(size_t) l]) {
             if (x.host) continue;
@@ -572,6 +602,23 @@ void PromptPath::issue(int l, int rows) {
         flush_copies(cudaMemcpyHostToDevice, copy_);
     }
     cudaEventRecord(copied_[b], copy_);
+}
+
+// Layer l's experts only the pack holds (file_copies_), read in batches into pinned buffers and copied to their staging slots
+// of half b on the copy stream. A failed read copies the layer's file experts from the pack's mapping instead, as without
+// the buffers (a slot already written gets the same bytes again), and the rest of the read does so too.
+void PromptPath::file_from_pack(int l, int b) {
+    std::string err;
+    const bool ok = pack_reads_.copy(file_copies_, copy_, 0, err);
+    file_copies_.clear();
+    if (ok) return;
+    basalt::log::warn("basalt mistral5", "prompt path: reading layer %d's experts from the pack failed (%s); copying them from "
+                      "its mapping", l, err.c_str());
+    file_reads_ = false;
+    const uint64_t slot = m_.stage_slot();
+    for (const Staged& x : ram_[(size_t) l])
+        if (x.host && x.file)
+            cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * slot, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
 }
 
 // The listed copies on `st` as one batched call: one call for a layer's hundreds of experts costs the host far less than a call

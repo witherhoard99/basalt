@@ -121,6 +121,7 @@ public:
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
     int device() const { return device_; }
+    int fd() const { return fd_; }   ///< a descriptor of the pack, reading through the file cache
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier_.get(); }

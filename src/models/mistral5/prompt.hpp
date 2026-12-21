@@ -3,12 +3,14 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into two alternating staging buffers. The squared ReLU of the MLPs
+// card's from the tier, the others copied into two alternating staging buffers: from the RAM tier, or, for those only the
+// pack holds, read from the pack into pinned buffers first (core::FileStaging). The squared ReLU of the MLPs
 // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
 #pragma once
 
+#include "basalt/core/file_staging.hpp"
 #include "models/mistral5/model.hpp"
 
 #include <cuda_runtime.h>
@@ -165,6 +167,8 @@ private:
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
+        bool file = false;        // only the pack holds it (`host` is its mapping): read from the pack at `off` (pack_reads_)
+        uint64_t off = 0;
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
@@ -191,6 +195,15 @@ private:
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    // The experts only the pack holds: read in batches of kFileExperts into two pinned buffers, one filling while the other's
+    // copies to the staging run, instead of copying from the pack's mapping (a page fault at a time). The buffers are
+    // pinned at the first prompt that has such experts and kept for the session. Without them (the pinned buffers or the
+    // reader cannot open, or a read failed), those experts are copied from the mapping as before: the same bytes.
+    static constexpr int kFileExperts = 16;
+    core::FileStaging pack_reads_;
+    std::vector<core::FileStaging::Copy> file_copies_;
+    bool file_reads_ = false;                        // this read's file experts go through pack_reads_
+    void file_from_pack(int l, int b);
 };
 
 }  // namespace basalt::models::mistral5
