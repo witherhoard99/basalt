@@ -100,8 +100,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
-  When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging of
-  the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and
+  When experts keep homes on the main card, the homes leave room for at least an 8,192-row chunk plus the staging of
+  the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes. Between prompts,
+  copies beside the homes fill that room; a prompt read in chunks closes them first and they come back after it. And
   elastic KV growth tries to leave that room free above `--vram-reserve-mib` (less what an open prompt's buffers already
   hold), shrinking cached copies first, and uses that room down to `--vram-reserve-mib` rather than refusing a
   conversation when no borrowable copies remain;

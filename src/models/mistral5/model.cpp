@@ -90,12 +90,15 @@ uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
 core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot) {
     core::ExpertTier::Reserve res;
     res.copies = sizing.need - sizing.lendable;
-    // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
+    // Homes stay through a prompt: beside them, prompt buffers for at least an 8K-row chunk and staging for a layer's
+    // two-ahead copies of off-card experts.
     res.homes = sizing.need + PromptPath::reserve_bytes(g, context);
     res.per_off = 2 * slot;
-    // attach() still needs the full sum for plan_ext(). On reclaim the session is already
-    // backed, so a copies-only tier needs just the module allowance above its free floor.
-    res.beside_homes = res.homes - kModuleRoom;
+    // The copies next to the homes leave only what decode needs: a prompt read in chunks closes them first (it needs
+    // the staging as well, PromptPath::begin) and they come back after it; a shorter one runs in decode windows. At
+    // attach the session is not backed yet, so plan_ext() adds `modules` back to the full sum. On reclaim the session
+    // is backed, so a copies-only tier needs just the module allowance above its free floor.
+    res.beside_homes = sizing.need - kModuleRoom;
     res.modules = kModuleRoom;
     return res;
 }
