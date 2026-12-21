@@ -6,6 +6,7 @@ add_executable(platform_memory_test
   tests/platform/memory_test.cpp
   tests/platform/memory_thp_test.cpp)
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
+target_compile_definitions(platform_memory_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
 basalt_embed_manifest(platform_memory_test)
 basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
 # an integrated GPU's free memory from the host's available memory (CPU only).

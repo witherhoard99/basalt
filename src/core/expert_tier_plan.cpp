@@ -939,8 +939,10 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
+        // `cached`: the CPU just read this miss through the mapping, so the file cache mostly holds it (FileReads)
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
+                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes,
+                          file_.data() + blob_off_at(layer, e)});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;
@@ -985,8 +987,8 @@ void ExpertTier::report(const char* tag) const {
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
     }
     if (reads_.is_open())
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
-                          reads_.unbuffered() ? "unbuffered" : "through the file cache");
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s; %.1f%% of their bytes copied from the file cache)",
+                          tag, (long long) read_, reads_.unbuffered() ? "unbuffered" : "through the file cache", 100.0 * reads_.cache_share());
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))

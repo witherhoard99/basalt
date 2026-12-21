@@ -428,5 +428,10 @@ void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n);
 /// caller opted out of that cache - which already reads ahead around a sequential reader.  Bytes reached only
 /// through a descriptor are therefore warmed as they are read, not ahead of it.
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
+/// Whether every page of [p, p + bytes) of a mapped view is in memory now, so reading the range costs no disk read.
+/// Linux asks mincore (for a file mapping: whether the file cache holds the pages). Windows answers false: it has no
+/// such query for a mapped view, and a caller then reads the range the way it would without asking. A snapshot, not a
+/// hold: a page can leave right after, and a read of it then still returns its bytes, only from the disk.
+bool pages_resident(const void* p, uint64_t bytes);
 
 }  // namespace basalt::platform

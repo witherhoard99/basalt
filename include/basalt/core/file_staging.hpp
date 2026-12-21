@@ -2,7 +2,8 @@
 //
 // A prompt reads the experts that neither the card nor the RAM tier holds from the pack, in batches through FileReads
 // into two pinned buffers: one fills while the other's copies to the card run, and a buffer is refilled once its copies
-// have landed. Copying from the pack's mapping instead would fault it in a page at a time.
+// have landed. Copying from the pack's mapping instead would fault it in a page at a time; but where the file cache
+// already holds an expert (`cached`, FileReads::Blob), its pieces are copied from the mapping rather than read again.
 #pragma once
 
 #include "basalt/core/file_reads.hpp"
@@ -17,10 +18,11 @@ namespace basalt::core {
 
 class FileStaging {
 public:
-    /// `bytes` of the file at `off` go to `dst` in device memory.
+    /// `bytes` of the file at `off` go to `dst` in device memory; `cached`, when set, is where the pack's mapping holds them.
     struct Copy {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
+        const uint8_t* cached = nullptr;
     };
     static constexpr int kCards = 2;
 

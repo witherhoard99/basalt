@@ -4,11 +4,14 @@
 // through platform::DirectFile: an aligned piece lands straight in its slot, a misaligned one through a staging buffer,
 // so the CPU never faults the file in a page at a time. Read around the OS file cache, the cache does not compete with
 // the RAM tier for memory; on Windows, where the pack is also mapped, that is the tier's choice (see open). A file
-// system that refuses unbuffered reads is read through the file cache instead.
+// system that refuses unbuffered reads is read through the file cache instead. A blob that names where a mapping of the
+// file holds its bytes (`cached`) is copied from there, a piece at a time, where the file cache already holds them: an
+// expert the CPU just read through the mapping is then not read from the disk a second time.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -20,10 +23,12 @@ namespace basalt::core {
 
 class FileReads {
 public:
-    /// `bytes` of the file at `off` go to `dst`.
+    /// `bytes` of the file at `off` go to `dst`. `cached`, when set, is where a mapping of the same file holds those
+    /// bytes: each piece whose pages are all in memory (platform::pages_resident) is copied from it instead of read.
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
+        const uint8_t* cached = nullptr;
     };
 
     FileReads() = default;
@@ -46,6 +51,14 @@ public:
     bool busy() const { return started_; }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
+    /// The bytes the batches so far landed, and of those the bytes copied from the file cache through `cached`.
+    uint64_t bytes_landed() const { return landed_.load(std::memory_order_relaxed); }
+    uint64_t bytes_from_cache() const { return from_cache_.load(std::memory_order_relaxed); }
+    /// bytes_from_cache over bytes_landed (0 before anything landed).
+    double cache_share() const {
+        const uint64_t n = bytes_landed();
+        return n ? (double) bytes_from_cache() / (double) n : 0.0;
+    }
 
 private:
     struct Piece {
@@ -56,6 +69,11 @@ private:
         uint8_t* dst = nullptr;
         bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
     };
+    struct Copy {                 ///< a piece the file cache holds: copied from the mapping
+        const uint8_t* src = nullptr;
+        uint8_t* dst = nullptr;
+        uint64_t bytes = 0;
+    };
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
     bool read_buffered(const std::vector<Blob>& blobs);
@@ -64,6 +82,8 @@ private:
     int fd_ = -1;
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
     std::vector<Piece> pieces_;
+    std::vector<Copy> copies_;
+    std::atomic<uint64_t> landed_{0}, from_cache_{0};
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;

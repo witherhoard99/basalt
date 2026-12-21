@@ -1,6 +1,6 @@
 // src/platform/memory_advise.cpp - see include/basalt/platform/memory.hpp.
-// This file: advice to the kernel (read-ahead, huge pages and their budget, dropping a mapped view), aligned
-// allocations, the page size.
+// This file: advice to the kernel (read-ahead, huge pages and their budget, dropping a mapped view), whether a mapped
+// range is in memory, aligned allocations, the page size.
 #include "memory_internal.hpp"
 
 namespace basalt::platform {
@@ -65,6 +65,11 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     // view of the same file gets the prefetch from the overload above.
     (void) fd; (void) offset; (void) bytes;
 }
+
+bool pages_resident(const void* p, uint64_t bytes) {
+    (void) p; (void) bytes;
+    return false;
+}
 #else
 namespace {
 constexpr uint64_t kAdviseStep = 128ull << 10;
@@ -89,6 +94,22 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     if (fd < 0 || !read_ahead_enabled()) return;
     for (uint64_t at = 0; at < bytes; at += kAdviseStep)
         (void) posix_fadvise(fd, (off_t) (offset + at), (off_t) std::min(kAdviseStep, bytes - at), POSIX_FADV_WILLNEED);
+}
+
+bool pages_resident(const void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return false;
+    const long ps = sysconf(_SC_PAGE_SIZE);
+    const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096;
+    const uintptr_t lo = (uintptr_t) p & ~(pg - 1), hi = ((uintptr_t) p + bytes + pg - 1) & ~(pg - 1);
+    unsigned char vec[256];   // one byte a page: the range is asked for in steps of this many pages
+    for (uintptr_t at = lo; at < hi;) {
+        const size_t n = (size_t) std::min<uintptr_t>((hi - at) / pg, sizeof vec);
+        if (mincore((void*) at, n * pg, vec) != 0) return false;   // not mapped (ENOMEM), or asked wrongly: read it
+        for (size_t i = 0; i < n; ++i)
+            if ((vec[i] & 1) == 0) return false;
+        at += n * pg;
+    }
+    return true;
 }
 #endif
 

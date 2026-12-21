@@ -564,7 +564,7 @@ void PromptPath::issue(int l, int rows) {
         } else if (x.batch) {
             queue(b, x);
         } else if (x.file && file_reads_) {   // read from the pack below, once the batched copies are queued
-            file_copies_.push_back({x.off, x.bytes, staging_ + ((size_t) b * stage_n_ + x.k) * slot});
+            file_copies_.push_back({x.off, x.bytes, staging_ + ((size_t) b * stage_n_ + x.k) * slot, x.host});   // host: the mapping
         } else {
             uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
             cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);

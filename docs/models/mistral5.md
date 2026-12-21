@@ -82,12 +82,16 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
-  routing to can replace cached copies of experts it stopped using.
+  routing to can replace cached copies of experts it stopped using. The pool computes the file tier's experts from the
+  pack's mapping. After the window, each of them takes a place in the RAM tier: the pieces the file cache still holds
+  are copied from it, the rest read around the cache, so an expert the pool just read is not read from the disk again.
+  The TIER line gives the share copied from the cache.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. Experts only the pack holds (the file tier) are read from it in batches of
   16 into two page-locked buffers of about 53.5 MB each (Nano), kept for the session, one filling while the other's copies run; on
-  Linux the reads go around the file cache where the file system allows it. If those buffers cannot be allocated or a read
+  Linux the reads go around the file cache where the file system allows it, except the pieces the file cache already
+  holds, which are copied from the pack's mapping. If those buffers cannot be allocated or a read
   fails, the experts are copied from the pack's mapping, which faults it in a page at a time. The bytes are the same either
   way. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from

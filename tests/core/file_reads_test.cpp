@@ -1,11 +1,14 @@
-// tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment (no GPU).
+// tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment, and copies the
+// pieces a mapping holds in memory instead of reading them (no GPU).
 #include "basalt/core/file_reads.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -81,6 +84,45 @@ int main() {
         around.start(blobs);
         CHECK(around.wait(err));
         for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
+    }
+
+    // `cached`: a piece whose pages are in memory is copied from there, any other piece is read. To see which way each
+    // piece came, the stand-in "mapping" holds bytes the file does not. A touched heap buffer is in memory where the OS
+    // answers the question (Linux; on Windows nothing is copied), and a sparse file's never-read hole is in memory nowhere.
+    {
+        const uint64_t off = 4095, len = (2u << 20) + 333;   // three pieces, unaligned at both ends
+        std::vector<uint8_t> other(len);
+        for (uint8_t& b : other) b = (uint8_t) ~rng();
+        std::vector<uint8_t> got(len, 0);
+        const uint64_t landed = reads.bytes_landed(), from_cache = reads.bytes_from_cache();
+        const bool copies = reads.unbuffered() && basalt::platform::pages_resident(other.data(), len);
+        reads.start({{off, len, got.data(), other.data()}});
+        CHECK(reads.wait(err));
+        CHECK(reads.bytes_landed() == landed + len);
+        CHECK(std::memcmp(got.data(), copies ? other.data() : data.data() + off, len) == 0);
+        CHECK(reads.bytes_from_cache() == from_cache + (copies ? len : 0));
+        std::printf("file_reads_test: a blob held in memory was %s\n", copies ? "copied from it" : "read (no residency answer here)");
+
+        const std::string hpath = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_hole.bin";
+        {
+            std::FILE* f = std::fopen(hpath.c_str(), "wb");   // an 8 MiB hole, then one byte
+            CHECK(f && std::fseek(f, 8l << 20, SEEK_SET) == 0 && std::fputc(1, f) == 1);
+            if (f) std::fclose(f);
+        }
+        std::optional<basalt::platform::MappedFile> hole = basalt::platform::MappedFile::open_ro(hpath, &err);
+        CHECK(hole.has_value());
+        if (hole && basalt::platform::pages_resident(hole->data() + 123, len)) {
+            std::printf("file_reads_test: the file system cached a sparse file's hole; that case is SKIPPED\n");
+        } else if (hole) {
+            std::vector<uint8_t> got2(len, 0);
+            const uint64_t fc = reads.bytes_from_cache();
+            reads.start({{off, len, got2.data(), hole->data() + 123}});
+            CHECK(reads.wait(err));
+            CHECK(std::memcmp(got2.data(), data.data() + off, len) == 0);
+            CHECK(reads.bytes_from_cache() == fc);
+        }
+        hole.reset();
+        std::remove(hpath.c_str());
     }
 
     // the direct path: 4096-aligned offsets, lengths and destinations land in place, no staging copy

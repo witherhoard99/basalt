@@ -85,6 +85,11 @@ void FileReads::run() {
         ready_ = false;
         lk.unlock();
         const bool ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
+        if (ok) {
+            uint64_t bytes = 0;
+            for (const Blob& b : batch_) bytes += b.bytes;
+            landed_.fetch_add(bytes, std::memory_order_relaxed);
+        }
         lk.lock();
         ok_ = ok;
         done_ = true;
@@ -99,15 +104,21 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
 }
 
 // Each blob in aligned pieces; a landed piece's wanted bytes are copied to their place and its buffer takes the next piece.
-// A piece the unbuffered read fails goes through the file cache.
+// A piece the unbuffered read fails goes through the file cache. A piece the file cache holds whole, where the blob names
+// a mapping of it (`cached`), is copied from the mapping while the reads are out instead: the same bytes, no disk read.
 bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     pieces_.clear();
+    copies_.clear();
     for (const Blob& b : blobs) {
         const uint64_t end = b.off + b.bytes;
         for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
             const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = b.dst + (lo - b.off);
+            if (b.cached && platform::pages_resident(b.cached + (lo - b.off), hi - lo)) {
+                copies_.push_back({b.cached + (lo - b.off), dst, hi - lo});
+                continue;
+            }
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
             const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
             pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct});
@@ -135,6 +146,13 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         }
     };
     for (int buf = 0; buf < kDepth; ++buf) submit(buf);
+    // a page that left the cache since it was asked about faults back in here: slower, the same bytes
+    uint64_t copied = 0;
+    for (const Copy& c : copies_) {
+        std::memcpy(c.dst, c.src, (size_t) c.bytes);
+        copied += c.bytes;
+    }
+    from_cache_.fetch_add(copied, std::memory_order_relaxed);
     platform::Completion done[kDepth];
     while (in_flight > 0) {
         const int n = direct_.wait(done, kDepth, -1);
