@@ -92,6 +92,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         ok = false;
     }
     ex->issue_copies();
+    prompt_->experts_moved();
     ex->end_window(rows, stream_);
     win_pos_ = pos0;
     win_rows_ = rows;

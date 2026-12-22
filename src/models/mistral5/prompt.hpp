@@ -94,6 +94,8 @@ public:
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
     bool restore_tier(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    /// A decode window moved experts between their places: the next begin opens again, from where they are now.
+    void experts_moved() { moved_ = began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
@@ -144,6 +146,7 @@ private:
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
     bool began_ = false;
+    bool moved_ = false;                // experts moved since the open (experts_moved)
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
