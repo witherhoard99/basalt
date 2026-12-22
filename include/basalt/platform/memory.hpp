@@ -281,7 +281,7 @@ inline uint64_t ram_hard_floor(uint64_t floor) {
 inline constexpr double kStallSomePct = 60.0;
 inline constexpr double kStallFullPct = 40.0;
 /// How long a request that arrives below the guard's floor waits for RAM to come back before it starts.
-inline constexpr uint64_t kRamAdmitWaitMs = 30000;
+inline constexpr uint64_t kRamAdmitWaitMs = 10000;
 
 /// Prompt tokens past the live conversation up to which a request only continues it (the server's wrap-up after a
 /// thinking budget) rather than starting a turn of its own.
