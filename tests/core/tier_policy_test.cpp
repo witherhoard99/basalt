@@ -253,6 +253,19 @@ int main() {
     CHECK(pick_victim(idx, st, 6, busy, 1) == 3);
     int32_t none[3] = {-1, -1, -1};
     CHECK(pick_victim(none, st, 3, nullptr, 0) == -1);
+    // with lookup counts the least looked up goes first, recency among equals
+    const uint16_t lk[6] = {1, 0, 4, 2, 0, 1};
+    CHECK(pick_victim(idx, st, 6, nullptr, 0, lk) == 0);
+    int busy0[1] = {0};
+    CHECK(pick_victim(idx, st, 6, busy0, 1, lk) == 5);
+
+    // experts RAM and the card both hold: the one the card gives up last, never one only one of them holds
+    const int32_t slots[6] = {4, 5, -1, 6, -1, 7};
+    CHECK(pick_doubled(idx, slots, st, 6) == 5);
+    CHECK(pick_doubled(idx, slots, st, 6, lk) == 3);
+    CHECK(pick_doubled(none, slots, st, 3) == -1);
+    const int32_t off[6] = {-1, 5, -1, -1, 6, -1};
+    CHECK(pick_doubled(idx, off, st, 6, lk) == -1);
 
     // swap-slot accounting on a model of one layer: a spare slot, a victim and a candidate per swap; the slot set
     // stays a permutation and exactly one expert changes sides each time

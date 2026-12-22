@@ -496,15 +496,29 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
 }
 
 /// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
-/// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
-inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {
+/// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. With `looks` the one looked up least lately goes first and
+/// recency decides among equals (yields_before). Returns -1 when none qualifies.
+inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy,
+                       const uint16_t* looks = nullptr) {
     int best = -1;
     for (int e = 0; e < n_expert; ++e) {
         if (idx[e] < 0) continue;
         bool skip = false;
         for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
         if (skip) continue;
-        if (best < 0 || stamp[e] < stamp[best]) best = e;
+        if (best < 0 || yields_before(looks ? looks[e] : 0, stamp[e], looks ? looks[best] : 0, stamp[best])) best = e;
+    }
+    return best;
+}
+
+/// The pinned expert of a layer whose RAM place holds what the main card holds too: of those, the one the card would give
+/// up last (yields_before), or -1 when RAM and the card hold different experts. `idx[e] >= 0` marks pinned experts,
+/// `res[e] >= 0` those with a landed card slot; `looks` as in pick_victim.
+inline int pick_doubled(const int32_t* idx, const int32_t* res, const uint64_t* stamp, int n_expert, const uint16_t* looks = nullptr) {
+    int best = -1;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0 || res[e] < 0) continue;
+        if (best < 0 || yields_before(looks ? looks[best] : 0, stamp[best], looks ? looks[e] : 0, stamp[e])) best = e;
     }
     return best;
 }

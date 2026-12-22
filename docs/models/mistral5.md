@@ -88,7 +88,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   RAM tier: the pieces the file cache still holds are copied from it, the rest read around the cache, so an expert the
   pool just read is not read from the disk again. The TIER line gives the share copied from the cache. Once they have
   landed, their pages go back to the OS: the RAM tier holds the bytes, and a second copy in the file cache only makes
-  the system reclaim and swap to find room for the experts no tier holds.
+  the system reclaim and swap to find room for the experts no tier holds. With experts in the file, the RAM tier and the
+  card's copies hold different experts; a prompt that closes the copies first moves the most used ones into RAM.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. Experts only the pack holds (the file tier) are read from it in batches of

@@ -565,6 +565,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         // a refilled expert's RAM place holds its bytes: the file cache's copy would only push out experts no tier holds
         reads_.set_give_back(true);
+        exclusive_ = s_.exclusive_copies && homes_.main > 0 && peers_.empty() && !unified && !s_.diag_tier_frozen;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);

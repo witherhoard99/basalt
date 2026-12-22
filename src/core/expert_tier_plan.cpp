@@ -301,6 +301,7 @@ bool ExpertTier::restore(bool ranked_too) {
 void ExpertTier::shrink() {
     if (ext_per_layer_ == 0) return;
     settle();
+    if (exclusive_ && !tier_failed_) save_sole_copies();
     const int64_t nb = base_slots();
     for (int l = 0; l < n_layers_; ++l) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
     for (int64_t s = nb; s < (int64_t) owner_.size(); ++s) {
@@ -921,34 +922,6 @@ bool ExpertTier::grow_finish() { return finish_bulk(); }
 void ExpertTier::grow() {
     grow_start();
     grow_finish();
-}
-
-bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
-    if (!await_reads(err)) return false;
-    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
-    const size_t base = (size_t) layer * n_expert_;
-    blobs_.clear();
-    for (int i = 0; i < k; ++i) {
-        reading[i] = false;
-        const int e = ids[i];
-        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e))) {
-            for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
-            continue;
-        }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
-        if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
-        ram_idx_[base + e] = ram_idx_[base + v];
-        ram_idx_[base + v] = -1;
-        // `cached`: the CPU just read this miss through the mapping, so the file cache mostly holds it (FileReads)
-        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes,
-                          file_.data() + blob_off_at(layer, e)});
-        reading[i] = true;
-    }
-    if (blobs_.empty()) return true;
-    read_ += (int64_t) blobs_.size();
-    reads_.start(blobs_);
-    return true;
 }
 
 bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }

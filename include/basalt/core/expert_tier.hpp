@@ -5,9 +5,11 @@
 // is also a cache of it: a lookup reads the file experts it routes to into the places of the layer's least recently used
 // pinned ones (FileReads), and the CPU computes them from there. The main card's other slots (shared
 // core::ExpertCache storage) hold copies of pinned experts; its homes and copies share a per-layer LRU, and a home that
-// loses its slot, on either card, goes to RAM, into the place of the expert taking the slot. The GPUs compute the experts they
-// hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the pinned experts it
-// computed are copied into the main card's LRU on a side stream so the next token finds them there.
+// loses its slot, on either card, goes to RAM, into the place of the expert taking the slot. With
+// ExpertTierSpec::exclusive_copies a file read first takes the RAM place of an expert the main card also holds, whose copy
+// then leaves the card as a home does. The GPUs compute the experts they hold; the CPU pool computes the rest from RAM or
+// the mapped file while the GPUs work, and the pinned experts it computed are copied into the main card's LRU on a side
+// stream so the next token finds them there.
 #pragma once
 #include <algorithm>
 #include <vector>
@@ -124,6 +126,12 @@ struct ExpertTierSpec {
     /// The main card keeps its homes whatever room RAM has: for a model whose prompts stage the RAM experts on the card
     /// and never borrow its slots. False: where RAM is roomy the card holds copies only, which a long prompt borrows.
     bool keep_homes = false;
+    /// With homes on the main card and experts left in the file, RAM and the card's copies hold different experts: a file
+    /// read takes the RAM place of an expert the card also holds a copy of, else of the one the card's own order gives up
+    /// first (victim_half_life), and an expert whose slot holds its only copy leaves the card the way a home does, into
+    /// RAM. A shrink moves those that outrank RAM's into it first. Not with a second card, on unified memory or with
+    /// diag_tier_frozen. False: a copy keeps its RAM place until it is the layer's least recently used.
+    bool exclusive_copies = false;
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
@@ -459,7 +467,7 @@ public:
 private:
     bool plan_ext(std::string& err);
     bool reopen_base(int64_t n, std::string& err);
-    /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
+    /// A slot's copy on its way. `out` >= 0: the sole copy it replaces is on its way to RAM place `place`.
     struct Pending {
         int layer, expert, slot, event;
         int out = -1, place = -1;
@@ -544,13 +552,28 @@ private:
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                            float* rows, bool reading);
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
-    /// and starts reading them there; `reading[i]` marks those of `ids`.
+    /// (with exclusive_, first those of experts the main card holds too, then in the card's order) and starts reading them
+    /// there; `reading[i]` marks those of `ids`.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
+    /// Whether `slot` holds the only copy of its expert outside the file: a home, or with exclusive_ a copy whose RAM place
+    /// a file read took. Its expert leaves the card through the layer's spare RAM place.
+    bool sole_copy(int layer, int32_t slot) const {
+        if (slot < base_slots()) return homes_.main > 0;
+        const int32_t o = owner_[(size_t) slot];
+        return exclusive_ && o >= 0 && !pinned(layer, o);
+    }
+    /// Before the slots beside the base arena close, with exclusive_: an expert whose slot there holds its only copy takes
+    /// the RAM place of one that gives way before it. The others are left to the file.
+    void save_sole_copies();
+    /// The lookup counts that rank `layer`'s RAM victims, or null: recency alone.
+    const uint16_t* ram_looks(int layer) const {
+        return exclusive_ && !looks_.empty() ? &looks_[(size_t) layer * n_expert_] : nullptr;
+    }
     /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
-    /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
+    /// that slot may hold a sole_copy, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
                   bool later = false);
@@ -693,8 +716,9 @@ private:
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
+    bool exclusive_ = false;                ///< RAM and the main card's copies hold different experts (ExpertTierSpec::exclusive_copies)
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
-    std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
+    std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a sole copy leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section

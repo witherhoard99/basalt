@@ -1,5 +1,6 @@
 // tests/core/expert_tier_grow_test.cpp - async ExpertCache zeroing, whole-expert bulk restore/seed above kMaxPending,
-// reclaim(restore=false)+grow_start ordering, and two-card overlapped grow_start/grow_finish.
+// reclaim(restore=false)+grow_start ordering, two-card overlapped grow_start/grow_finish, and exclusive copies through
+// refills, promotions, a shrink and a grow.
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_tier.hpp"
 
@@ -11,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -25,10 +27,15 @@ using namespace basalt;
 #if defined(BASALT_TEST_BULK_SYNC_FAILURE)
 // Report a failed completion after the real sync drains the work, without poisoning the CUDA context for the retry.
 static std::atomic_bool fail_bulk_sync = false;
+static std::atomic_int good_syncs = 0;   // completions that pass before the failed one
 extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t stream);
 extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
     const cudaError_t result = __real_cudaStreamSynchronize(stream);
-    if (result == cudaSuccess && fail_bulk_sync.exchange(false)) return cudaErrorUnknown;
+    if (result == cudaSuccess && fail_bulk_sync && good_syncs-- <= 0) {
+        fail_bulk_sync = false;
+        good_syncs = 0;
+        return cudaErrorUnknown;
+    }
     return result;
 }
 #endif
@@ -635,6 +642,136 @@ int main() {
             }
             platform::close_fd(mfd);
         }
+    }
+
+    // 8. Homes, copies beside them, a RAM tier and a file share (ExpertTierSpec::exclusive_copies): windows run as a model
+    //    with tables of its own runs them (lookups and promotions, the reads awaited, the copies behind an event).
+    {
+        constexpr int kCopies = 8, kRam = 12, kPicks = 6;
+        const auto spec_of = [&](bool exclusive, bool frozen) {
+            core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/true, "exclusive");
+            sp.diag_tier_ram = kRam;
+            sp.diag_tier_vram = kBaseTarget + kCopies;
+            sp.diag_tier_frozen = frozen;
+            sp.admit_uses = 2;
+            sp.admit_margin = 1;
+            sp.victim_half_life = 64;
+            sp.exclusive_copies = exclusive;
+            return sp;
+        };
+        const auto want = [&](int l, int e) { return data.data() + ((size_t) l * kExperts + (size_t) e) * (size_t) blob; };
+        std::vector<uint8_t> got((size_t) blob);
+        const auto on_card = [&](const uint8_t* dev, int l, int e) {
+            return cudaMemcpy(got.data(), dev, (size_t) blob, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                   std::memcmp(got.data(), want(l, e), (size_t) blob) == 0;
+        };
+        // every expert's bytes wherever the tier says they are, a RAM place for one expert only; the distinct ones a layer holds
+        const auto verify = [&](const core::ExpertTier& tier) {
+            int held = 0;
+            for (int l = 0; l < kLayers; ++l) {
+                std::vector<int> places((size_t) kRam + 1, 0);
+                for (int e = 0; e < kExperts; ++e) {
+                    const core::ExpertTier::Source src = tier.locate(l, e);
+                    if (src.dev) CHECK(on_card(src.dev, l, e));
+                    const uint8_t* host = tier.host_blob(l, e);
+                    CHECK(host && std::memcmp(host, want(l, e), (size_t) blob) == 0);
+                    const int32_t place = tier.ram_table()[(size_t) l * kExperts + (size_t) e];
+                    if (place >= 0) CHECK(++places[(size_t) place] == 1);
+                    held += src.dev || place >= 0;
+                }
+                CHECK(std::count(places.begin(), places.end(), 1) == kRam);
+            }
+            return (double) held / kLayers;
+        };
+        cudaStream_t st = nullptr;
+        cudaEvent_t ev = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess && cudaEventCreate(&ev) == cudaSuccess);
+        const auto run = [&](core::ExpertTier& tier, Lcg& rng, int windows) {
+            std::vector<core::ExpertTier::Lookup> lk((size_t) kLayers);
+            for (int w = 0; w < windows; ++w) {
+                tier.begin_token(1);
+                for (int l = 0; l < kLayers; ++l) {
+                    int32_t ids[kPicks];
+                    for (int n = 0; n < kPicks;) {
+                        const uint32_t hot = std::min({rng.next() % kExperts, rng.next() % kExperts, rng.next() % kExperts});
+                        const int32_t e = (int32_t) (hot + (uint32_t) w / 50) % kExperts;   // the hot ids drift
+                        if (std::find(ids, ids + n, e) == ids + n) ids[n++] = e;
+                    }
+                    CHECK(tier.lookup(l, ids, kPicks, lk[(size_t) l], err));
+                    tier.promote(l, lk[(size_t) l]);
+                }
+                CHECK(tier.await_reads(err));
+                for (int l = 0; l < kLayers; ++l)
+                    for (int i = 0; i < kPicks; ++i) {
+                        const core::ExpertTier::Lookup& k = lk[(size_t) l];
+                        CHECK(k.dev[i] ? on_card(k.dev[i], l, k.experts[i])
+                                       : k.host[i] && std::memcmp(k.host[i], want(l, k.experts[i]), (size_t) blob) == 0);
+                    }
+                CHECK(cudaEventRecord(ev, st) == cudaSuccess);
+                for (int l = 0; l < kLayers; ++l) tier.issue_after(l, ev);
+                if (w % 3) tier.settle();   // else each layer's next lookup lands its copies
+            }
+            tier.settle();
+        };
+        double held[2] = {};
+        int64_t from_file[2] = {};
+        for (const bool exclusive : {false, true}) {
+            core::ExpertTier tier(spec_of(exclusive, false));
+            CHECK(open_with_ext(tier, 0, /*keep_homes=*/true));
+            CHECK(tier.main_card_homes() == kBaseTarget && tier.slots() == kLayers * (kBaseTarget + kCopies));
+            CHECK(tier.file_homes() == kExperts - kBaseTarget - kRam);
+            Lcg rng{4242};
+            for (int turn = 0; turn < 4; ++turn) {
+                run(tier, rng, 150);
+                held[exclusive] += verify(tier) / 4;
+                // a prompt closes the copies: RAM keeps experts only their slots held
+                std::vector<uint8_t> before((size_t) kLayers * kExperts);
+                for (size_t i = 0; i < before.size(); ++i) before[i] = tier.residency_table()[i] >= 0 && tier.ram_table()[i] < 0;
+                tier.shrink();
+                CHECK(tier.slots() == kLayers * kBaseTarget);
+                verify(tier);
+                int kept = 0;
+                for (int l = 0; l < kLayers; ++l)
+                    for (int e = 0; e < kExperts; ++e) kept += before[(size_t) l * kExperts + (size_t) e] && tier.locate(l, e).pinned;
+                CHECK((kept > 0) == exclusive);
+                tier.grow();
+                CHECK(tier.slots() == kLayers * (kBaseTarget + kCopies));
+                verify(tier);
+            }
+            from_file[exclusive] = tier.file_lookups();
+        }
+        CHECK(held[1] > held[0] && held[1] <= kBaseTarget + kCopies + kRam);
+        CHECK(from_file[1] < from_file[0]);
+        std::printf("expert_tier_grow_test: %d homes, %d copies, %d RAM of %d: %.1f distinct a layer with exclusive copies, %.1f without; "
+                    "%lld file lookups against %lld\n", kBaseTarget, kCopies, kRam, kExperts, held[1], held[0],
+                    (long long) from_file[1], (long long) from_file[0]);
+        {   // a frozen tier places as it does without the parameter
+            core::ExpertTier a(spec_of(false, true)), b(spec_of(true, true));
+            CHECK(open_with_ext(a, 0, /*keep_homes=*/true) && open_with_ext(b, 0, /*keep_homes=*/true));
+            Lcg ra{99}, rb{99};
+            run(a, ra, 60);
+            run(b, rb, 60);
+            CHECK(a.residency_table() == b.residency_table() && a.ram_table() == b.ram_table());
+        }
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+        {   // copies that could not be saved: the file still has every expert's bytes, and the tier stops
+            core::ExpertTier tier(spec_of(true, false));
+            CHECK(open_with_ext(tier, 0, /*keep_homes=*/true));
+            Lcg rng{4242};
+            run(tier, rng, 150);
+            good_syncs = 3;   // the settled streams
+            fail_bulk_sync = true;
+            tier.shrink();
+            CHECK(!fail_bulk_sync && tier.tier_failed());
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e) {
+                    const uint8_t* host = tier.host_blob(l, e);
+                    CHECK(!tier.locate(l, e).dev && host && std::memcmp(host, want(l, e), (size_t) blob) == 0);
+                }
+        }
+#endif
+        cudaEventDestroy(ev);
+        cudaStreamDestroy(st);
     }
 
     cudaFreeHost(h_rows);

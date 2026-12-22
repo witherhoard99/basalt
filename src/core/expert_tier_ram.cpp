@@ -644,4 +644,67 @@ bool ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
     return finish_bulk();
 }
 
+bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+    if (!await_reads(err)) return false;
+    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+    const size_t base = (size_t) layer * n_expert_;
+    blobs_.clear();
+    for (int i = 0; i < k; ++i) {
+        reading[i] = false;
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e))) {
+            for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
+            continue;
+        }
+        // with exclusive_, first an expert whose card copy has landed: the card computes it, so its RAM place has no reader
+        int v = exclusive_ ? core::policy::pick_doubled(&ram_idx_[base], &res_[base], &stamp_[base], n_expert_, ram_looks(layer)) : -1;
+        if (v < 0) v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k, ram_looks(layer));
+        if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+        ram_idx_[base + e] = ram_idx_[base + v];
+        ram_idx_[base + v] = -1;
+        // `cached`: the CPU just read this miss through the mapping, so the file cache mostly holds it (FileReads)
+        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
+                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes,
+                          file_.data() + blob_off_at(layer, e)});
+        reading[i] = true;
+    }
+    if (blobs_.empty()) return true;
+    read_ += (int64_t) blobs_.size();
+    reads_.start(blobs_);
+    return true;
+}
+
+void ExpertTier::save_sole_copies() {
+    const int64_t nb = base_slots();
+    std::vector<int32_t> sole;
+    std::vector<size_t> saved;   // [layer * n_expert + e]
+    cudaError_t ce = cudaSuccess;
+    for (int l = 0; l < n_layers_; ++l) {
+        const size_t base = (size_t) l * n_expert_;
+        const uint16_t* looks = ram_looks(l);
+        const auto yields = [&](int a, int b) {
+            return core::policy::yields_before(looks ? looks[a] : 0, stamp_[base + (size_t) a], looks ? looks[b] : 0, stamp_[base + (size_t) b]);
+        };
+        sole.clear();
+        for (int64_t s = nb + (int64_t) l * ext_per_layer_; s < nb + (int64_t) (l + 1) * ext_per_layer_; ++s)
+            if (sole_copy(l, (int32_t) s)) sole.push_back((int32_t) s);
+        std::stable_sort(sole.begin(), sole.end(), [&](int32_t a, int32_t b) { return yields(owner_[(size_t) b], owner_[(size_t) a]); });
+        for (const int32_t s : sole) {
+            const int e = owner_[(size_t) s];
+            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, nullptr, 0, looks);
+            if (v < 0 || !yields(v, e)) break;
+            std::swap(ram_idx_[base + (size_t) e], ram_idx_[base + (size_t) v]);
+            saved.push_back(base + (size_t) e);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(ram_ptr(l, e), slot_ptr(s), blob_bytes_at(l, e), cudaMemcpyDeviceToHost, out_stream_);
+        }
+    }
+    if (saved.empty()) return;
+    if (const cudaError_t sync = cudaStreamSynchronize(out_stream_); ce == cudaSuccess) ce = sync;
+    if (ce == cudaSuccess) return;
+    basalt::log::error(s_.area.c_str(), "tier save of the closing slots: %s", cudaGetErrorString(ce));
+    for (const size_t i : saved) ram_idx_[i] = -1;   // their places may hold part of the bytes: the file has them whole
+    tier_failed_ = true;
+}
+
 }  // namespace basalt::core
