@@ -125,12 +125,12 @@ void ExpertTier::begin_token(int n_tokens) {
 
 void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
 
-bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, const uint8_t* const* held) {
     land(layer);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, held, err)) return false;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;

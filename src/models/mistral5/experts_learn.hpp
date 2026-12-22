@@ -1,12 +1,43 @@
 // src/models/mistral5/experts_learn.hpp - layer-by-layer learn, refill fence and promotion-drain ordering for TierExperts.
 //
-// Factored out of experts.cpp so CPU tests can pin merge-event fencing, final async-read completion and failure
-// handling (including a failed last-layer read before promotions drain) without a CUDA device.
+// Factored out of experts.cpp so CPU tests can pin merge-event fencing, final async-read completion, how long a refill
+// keeps the read buffers it copies from and failure handling (including a failed last-layer read before promotions drain)
+// without a CUDA device.
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace basalt::models::mistral5 {
+
+// The read buffers (core::ReadBuffers) a window's refills copy from. The tier starts a layer's refills in its lookup and has
+// waited for them only when its next lookup or await_reads returns, so a buffer goes back then and no sooner: the next
+// window's visits, which take buffers of their own meanwhile, never read into one that is still being copied.
+template <class Buffers>
+class RefillLoans {
+public:
+    explicit RefillLoans(Buffers& from) : from_(from) {}
+    /// The bytes of the blob at `off` for the lookup about to start, or null (the refill reads the file).
+    const uint8_t* lend(uint64_t off) {
+        next_.push_back(off);
+        return from_.hold(off);
+    }
+    /// That lookup returned: the refills of the one before have landed.
+    void looked_up() {
+        landed();
+        out_.swap(next_);
+    }
+    /// Every refill has landed (await_reads returned).
+    void landed() {
+        for (const uint64_t off : out_) from_.release(off);
+        out_.clear();
+    }
+
+private:
+    Buffers& from_;
+    std::vector<uint64_t> next_, out_;
+};
 
 // Runs the pending window's per-layer lookups/promotions. When file-backed refills are active (`refill`), each layer
 // with choices waits for its merge group (`wait_merge`) before lookup() can overwrite a victim RAM slot in place, and

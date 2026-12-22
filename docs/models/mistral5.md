@@ -82,14 +82,15 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
-  routing to can replace cached copies of experts it stopped using. The pool computes the file tier's experts from the
-  pack's mapping; as a layer's rows reach it, the routed ones are asked of the OS whole, on a thread of their own, so
-  they arrive in large reads instead of a page window at a time. After the window, each of them takes a place in the
-  RAM tier: the pieces the file cache still holds are copied from it, the rest read around the cache, so an expert the
-  pool just read is not read from the disk again. The TIER line gives the share copied from the cache. Once they have
-  landed, their pages go back to the OS: the RAM tier holds the bytes, and a second copy in the file cache only makes
-  the system reclaim and swap to find room for the experts no tier holds. With experts in the file, the RAM tier and the
-  card's copies hold different experts; a prompt that closes the copies first moves the most used ones into RAM.
+  routing to can replace cached copies of experts it stopped using. As a layer's rows reach the pool, the routed
+  experts of the file tier are read whole into page-aligned host buffers, around the file cache where the file system
+  allows it. The pool computes the RAM tier's experts meanwhile and each of the file's as it lands. During the next
+  window each of them takes a place in the RAM tier, copied from its buffer, so an expert the pool just read is not
+  read from the disk again. The 320 buffers (up to about 1 GB for Nano, taken as they are first used, on
+  top of `--resident-budget-gib`) hold the file experts of an ordinary window; a window with more computes them in
+  rounds, and the ones that lost their buffer are read again for the RAM tier. With no expert in the file there are
+  no buffers. With experts in the file, the RAM tier and the card's copies hold different experts; a prompt that closes
+  the copies first moves the most used ones into RAM.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. Experts only the pack holds (the file tier) are read from it in batches of

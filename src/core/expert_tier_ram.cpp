@@ -644,7 +644,7 @@ bool ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
     return finish_bulk();
 }
 
-bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, const uint8_t* const* held, std::string& err) {
     if (!await_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
@@ -662,10 +662,10 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
-        // `cached`: the CPU just read this miss through the mapping, so the file cache mostly holds it (FileReads)
+        // what memory has already is copied, not read (FileReads): the caller's own copy, else the pages of the mapping
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
                           ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes,
-                          file_.data() + blob_off_at(layer, e)});
+                          file_.data() + blob_off_at(layer, e), held ? held[i] : nullptr});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;

@@ -70,6 +70,60 @@ int main() {
     CHECK(std::memcmp(again.data(), data.data() + 10, 5000) == 0);
     CHECK(reads.wait(err));   // nothing out: returns at once
 
+    // a state belongs to one whole blob: one of several pieces that cannot be read fails alone, the others are ready with
+    // their bytes, the batch's wait reports it, and the next batch uses the state again
+    {
+        FileReads::ReadState good_state{}, bad_state{}, empty_state{};
+        std::vector<uint8_t> short_blob((2u << 20) + 1), good_blob((2u << 20) + 1);
+        reads.start({{1, good_blob.size(), good_blob.data(), nullptr, nullptr, &good_state},
+                     {kBytes - (2u << 20), short_blob.size(), short_blob.data(), nullptr, nullptr, &bad_state},
+                     {0, 0, nullptr, nullptr, nullptr, &empty_state}});
+        CHECK(reads.wait_one(empty_state, err));
+        CHECK(reads.wait_one(good_state, err));
+        CHECK(std::memcmp(good_blob.data(), data.data() + 1, good_blob.size()) == 0);
+        CHECK(!reads.wait_one(bad_state, err));
+        CHECK(bad_state.load() == FileReads::State::Failed);
+        CHECK(!reads.wait(err));
+        reads.start({{10, again.size(), again.data(), nullptr, nullptr, &bad_state}});
+        CHECK(reads.wait_one(bad_state, err));
+        CHECK(std::memcmp(again.data(), data.data() + 10, again.size()) == 0);
+        CHECK(reads.wait(err));
+    }
+    // `held`: copied whole from the process's own memory, whatever the file has there, with nothing read, and left alone by
+    // the give-back; a blob beside it is read as ever
+    {
+        FileReads h;
+        CHECK(h.open(path, fd, err));
+        h.set_give_back(true);
+        const uint64_t off = 4095, len = (2u << 20) + 333;
+        std::vector<uint8_t> own(len), got(len, 0), beside(len, 0);
+        for (uint8_t& b : own) b = (uint8_t) rng();
+        const std::vector<uint8_t> before = own;
+        FileReads::ReadState own_state{}, beside_state{};
+        h.start({{off, len, got.data(), nullptr, own.data(), &own_state}, {off, len, beside.data(), nullptr, nullptr, &beside_state}});
+        CHECK(h.wait_one(own_state, err));
+        CHECK(std::memcmp(got.data(), before.data(), len) == 0);
+        CHECK(h.wait_one(beside_state, err));
+        CHECK(std::memcmp(beside.data(), data.data() + off, len) == 0);
+        CHECK(h.wait(err));
+        CHECK(h.bytes_from_cache() == len && h.bytes_landed() == 2 * len);
+        h.start({});   // ends after the last batch gave its pages back
+        CHECK(h.wait(err));
+        CHECK(own == before);
+    }
+    // destroyed with a batch out: the reads land before the destructor returns, so their destinations may go after it
+    {
+        std::vector<uint8_t> late(5000000, 0);
+        FileReads::ReadState late_state{};
+        {
+            FileReads gone;
+            CHECK(gone.open(path, fd, err));
+            gone.start({{77, late.size(), late.data(), nullptr, nullptr, &late_state}});
+        }
+        CHECK(late_state.load() == FileReads::State::Ready);
+        CHECK(std::memcmp(late.data(), data.data() + 77, late.size()) == 0);
+    }
+
     // the same blobs read around the file cache, as a split stage or a peer tier sized by itself refills them (on
     // Windows too): the misaligned pieces go through the staging buffer and the last one is a short read at the end of
     // the file
@@ -198,7 +252,9 @@ int main() {
     }
     // a direct candidate past the end of the file fails the batch, and the next batch works again
     uint8_t* past_al = (uint8_t*) basalt::platform::alloc_aligned(8192, 4096);
-    areads.start({{kABytes - 4096, 8192, past_al}});
+    FileReads::ReadState past_state{};
+    areads.start({{kABytes - 4096, 8192, past_al, nullptr, nullptr, &past_state}});
+    CHECK(!areads.wait_one(past_state, err));
     CHECK(!areads.wait(err));
     basalt::platform::free_aligned(past_al);
     uint8_t* again_al = (uint8_t*) basalt::platform::alloc_aligned(4096, 4096);

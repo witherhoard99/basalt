@@ -960,7 +960,7 @@ void ExpertTier::report(const char* tag) const {
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
     }
     if (reads_.is_open())
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s; %.1f%% of their bytes copied from the file cache)",
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s; %.1f%% of their bytes copied from memory)",
                           tag, (long long) read_, reads_.unbuffered() ? "unbuffered" : "through the file cache", 100.0 * reads_.cache_share());
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)

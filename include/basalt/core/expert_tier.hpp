@@ -302,7 +302,9 @@ public:
     /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
-    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+    /// `held` ([k], optional): where the caller holds expert ids[i]'s bytes, or null. A read among them copies those and
+    /// leaves the file alone; they stay as they are until the next lookup or await_reads has returned.
+    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, const uint8_t* const* held = nullptr);
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
     void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
     /// After the layer's lookup of the window's experts `seen` (their recency before it: `before`): an expert's recency is
@@ -554,7 +556,7 @@ private:
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
     /// (with exclusive_, first those of experts the main card holds too, then in the card's order) and starts reading them
     /// there; `reading[i]` marks those of `ids`.
-    bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
+    bool read_misses(int layer, const int32_t* ids, int k, bool* reading, const uint8_t* const* held, std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use

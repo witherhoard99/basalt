@@ -1,8 +1,9 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/experts_jobs.hpp"
 #include "models/mistral5/experts_learn.hpp"
 
-#include "basalt/core/read_ahead.hpp"
+#include "basalt/core/read_buffers.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -28,6 +29,9 @@ namespace cpu = kernels::cpu;
 namespace {
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
+// The read buffers: a window's file experts keep theirs until the window after has refilled the RAM tier from them, while
+// that window reads its own. What does not fit is read twice (core::ReadBuffers).
+constexpr int kReadBuffers = 320;
 }  // namespace
 
 struct TierExperts::Impl {
@@ -42,10 +46,9 @@ struct TierExperts::Impl {
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
     std::vector<uint8_t> in_file;        // [layer * n_expert + e] only the pack holds it: `blob` is its mapping
-    // the routed experts only the pack holds, asked of the OS as a layer's visit starts (null: the pack holds none alone)
-    std::unique_ptr<core::ReadAhead> ahead;
-    std::vector<const void*> ahead_at;   // [pairs]
-    std::vector<uint64_t> ahead_bytes;   // [pairs]
+    std::unique_ptr<core::ReadBuffers> from_file;   // where a visit reads those (null: the pack holds none alone)
+    std::unique_ptr<RefillLoans<core::ReadBuffers>> loans;   // and what the tier's refills copy from them
+    std::vector<const uint8_t*> held;    // [pairs] a lookup's experts in those buffers
     bool tables = false;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
     // addresses, which change only where slots are lent or taken back, and the code that does that rebuilds (prompt_begin)
@@ -78,8 +81,7 @@ struct TierExperts::Impl {
     uint8_t* acts = nullptr;             // [rows_cap][kNativeActBytes]
     std::vector<uint8_t> quant;          // [rows_cap] a row with a pair off the card
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
-    std::vector<cpu::ExpertJobMulti> jobs;
-    std::vector<int> job_of;
+    VisitJobs jobs;
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::thread server;
@@ -100,6 +102,8 @@ struct TierExperts::Impl {
             }
             server.join();
         }
+        if (from_file)   // a refill a failed window left behind still copies from the buffers
+            if (std::string ignored; !tier->await_reads(ignored)) basalt::log::error("basalt mistral5", "%s", ignored.c_str());
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
@@ -120,24 +124,10 @@ struct TierExperts::Impl {
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
-    // On the doorbell's thread: the pool computes the layer's pairs off the card, each expert's rows in jobs of up to
-    // cpu::MAXT, into the mapped rows of their pairs.
+    // On the doorbell's thread: the pool computes the layer's pairs off the card into their mapped rows (VisitJobs).
     void run(int layer, int rows, bool peer_only) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
-        if (ahead && !peer_only) {   // the pool reads these from the file below: their reads go out now, whole
-            int na = 0;
-            for (int p = 0; p < n; ++p) {
-                const int e = ids_m[p];
-                if (e < 0 || e >= n_expert || !in_file[base + e]) continue;
-                bool seen = false;
-                for (int j = 0; j < na && !seen; ++j) seen = ahead_at[(size_t) j] == blob[base + e];
-                if (seen) continue;
-                ahead_at[(size_t) na] = blob[base + e];
-                ahead_bytes[(size_t) na++] = tier->blob_bytes(layer, e);
-            }
-            if (na) ahead->ask(ahead_at.data(), ahead_bytes.data(), (size_t) na);
-        }
         // the second card's pairs first: it computes them from the same rows while the pool does the RAM ones
         core::PeerExperts* peer = tier->peer_for(layer);
         bool peer_on = false;
@@ -153,31 +143,22 @@ struct TierExperts::Impl {
                 return;
             }
         }
-        std::fill(job_of.begin(), job_of.end(), -1);
+        jobs.clear();
         std::fill(quant.begin(), quant.end(), 0);
-        int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
-            int& j = job_of[(size_t) e];
-            if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
-                j = nj++;
-                jobs[(size_t) j] = cpu::ExpertJobMulti{};
-                jobs[(size_t) j].blob = blob[base + e];
-            }
-            cpu::ExpertJobMulti& job = jobs[(size_t) j];
-            job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
-            job.out[job.nt++] = out_m + (size_t) p * width;
+            const uint8_t* act = acts + (size_t) r * cpu::kNativeActBytes;
+            float* out = out_m + (size_t) p * width;
+            if (in_file[base + e]) jobs.add_file(e, {tier->file_offset(layer, e), tier->blob_bytes(layer, e)}, act, out);
+            else jobs.add(e, blob[base + e], act, out);
             quant[(size_t) r] = 1;
         }
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-        if (nj > 0) {
-            tier->pool()->start_split_multi_native(f, jobs.data(), nj);
-            tier->pool()->finish_split_multi_native();
-        }
         std::string err;
+        if (!jobs.run(*tier->pool(), f, err)) fail(err);
         if (peer_on && !peer->finish(out_m, err)) fail("the second card: " + err);
     }
 
@@ -350,12 +331,24 @@ struct TierExperts::Impl {
             [&](int l, std::string& e) {
                 tier->stamps_of(l, uniq.data(), nu, before.data());
                 core::ExpertTier::Lookup lk;
-                if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
+                if (from_file) {   // the refills copy what the window read
+                    const size_t base = (size_t) l * n_expert;
+                    for (int i = 0; i < nu; ++i) {
+                        const int32_t x = uniq[(size_t) i];
+                        held[(size_t) i] = in_file[base + (size_t) x] ? loans->lend(tier->file_offset(l, x)) : nullptr;
+                    }
+                }
+                if (!tier->lookup(l, uniq.data(), nu, lk, e, from_file ? held.data() : nullptr)) return false;
+                if (from_file) loans->looked_up();
                 tier->promote(l, lk);
                 tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
                 return true;
             },
-            [&](std::string& e) { return tier->await_reads(e); }, err);
+            [&](std::string& e) {
+                if (!tier->await_reads(e)) return false;
+                if (from_file) loans->landed();
+                return true;
+            }, err);
         if (!ok) return false;
         log_rows = 0;
         return true;
@@ -396,12 +389,18 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.blob.assign(tab_n, nullptr);
     p.in_file.assign(tab_n, 0);
     if (tier.file_homes() > 0) {
-        p.ahead = std::make_unique<core::ReadAhead>();
-        p.ahead_at.assign((size_t) p.pairs, nullptr);
-        p.ahead_bytes.assign((size_t) p.pairs, 0);
+        uint64_t most = 0;
+        for (int l = 0; l < p.n_layers; ++l)
+            for (int e = 0; e < p.n_expert; ++e) most = std::max(most, tier.blob_bytes(l, e));
+        p.from_file = std::make_unique<core::ReadBuffers>();
+        if (!p.from_file->open(m.flags().paths.front(), m.fd(), most, kReadBuffers, err)) {
+            err = "mistral5: " + err;
+            return nullptr;
+        }
+        p.loans = std::make_unique<RefillLoans<core::ReadBuffers>>(*p.from_file);
+        p.held.assign((size_t) p.pairs, nullptr);
     }
-    p.jobs.resize((size_t) p.pairs);
-    p.job_of.assign((size_t) g.n_expert, -1);
+    p.jobs.reserve(p.pairs, g.n_expert, p.from_file.get());
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (!p.acts || cudaMalloc(&p.d_tab, 2 * tab_n * sizeof(unsigned long long)) != cudaSuccess ||

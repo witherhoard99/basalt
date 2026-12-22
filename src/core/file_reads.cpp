@@ -59,6 +59,8 @@ void FileReads::start(const std::vector<Blob>& blobs) {
     {
         std::lock_guard<std::mutex> g(mu_);
         batch_ = blobs;
+        for (const Blob& b : batch_)
+            if (b.state) b.state->store(State::Pending, std::memory_order_relaxed);
         ready_ = true;
         done_ = false;
     }
@@ -75,6 +77,23 @@ bool FileReads::wait(std::string& err) {
     ok_ = true;
     err = "cannot read an expert from the pack";
     return false;
+}
+
+bool FileReads::wait_one(const ReadState& state, std::string& err) {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return done_ || state.load(std::memory_order_acquire) != State::Pending; });
+    if (state.load(std::memory_order_acquire) == State::Ready) return true;
+    err = "cannot read an expert from the pack";
+    return false;
+}
+
+void FileReads::complete(const Blob& blob, bool ok) {
+    if (!blob.state) return;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        blob.state->store(ok ? State::Ready : State::Failed, std::memory_order_release);
+    }
+    cv_.notify_all();
 }
 
 void FileReads::run() {
@@ -107,7 +126,7 @@ void FileReads::run() {
 void FileReads::give_back(const std::vector<Blob>& blobs) const {
     // the cache keeps a page a process still maps, so the mapping lets go of it first
     for (const Blob& b : blobs) {
-        if (b.bytes == 0) continue;   // advise_dontneed reads 0 as the rest of the file
+        if (b.bytes == 0 || b.held) continue;   // advise_dontneed reads 0 as the rest of the file
         if (b.cached) (void) platform::drop_mapped_view(b.cached, b.bytes, 0, b.bytes);
         platform::advise_dontneed(fd_, b.off, b.bytes);
     }
@@ -115,33 +134,62 @@ void FileReads::give_back(const std::vector<Blob>& blobs) const {
 
 bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     bool ok = true;
-    for (const Blob& b : blobs) ok = platform::pread_all(fd_, b.dst, b.bytes, b.off) && ok;
+    for (const Blob& b : blobs) {
+        bool landed = true;
+        if (b.held) {
+            std::memcpy(b.dst, b.held, (size_t) b.bytes);
+            from_cache_.fetch_add(b.bytes, std::memory_order_relaxed);
+        } else if (b.bytes > 0) {
+            landed = platform::pread_all(fd_, b.dst, b.bytes, b.off);
+        }
+        complete(b, landed);
+        ok = ok && landed;
+    }
     return ok;
 }
 
 // Each blob in aligned pieces; a landed piece's wanted bytes are copied to their place and its buffer takes the next piece.
 // A piece the unbuffered read fails goes through the file cache. A piece the file cache holds whole, where the blob names
 // a mapping of it (`cached`), is copied from the mapping while the reads are out instead: the same bytes, no disk read.
+// So is a blob the process holds itself (`held`). A blob is ready once all its pieces have landed.
 bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     pieces_.clear();
     copies_.clear();
-    for (const Blob& b : blobs) {
+    progress_.assign(blobs.size(), {});
+    for (size_t i = 0; i < blobs.size(); ++i) {
+        const Blob& b = blobs[i];
+        if (b.bytes == 0) {
+            complete(b, true);
+            continue;
+        }
+        if (b.held) {
+            copies_.push_back({b.held, b.dst, b.bytes, i});
+            ++progress_[i].pending;
+            continue;
+        }
         const uint64_t end = b.off + b.bytes;
         for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
             const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = b.dst + (lo - b.off);
+            ++progress_[i].pending;
             if (b.cached && platform::pages_resident(b.cached + (lo - b.off), hi - lo)) {
-                copies_.push_back({b.cached + (lo - b.off), dst, hi - lo});
+                copies_.push_back({b.cached + (lo - b.off), dst, hi - lo, i});
                 continue;
             }
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
             const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
-            pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct});
+            pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, i});
         }
     }
     bool ok = true;
-    const auto by_cache = [&](const Piece& p) { ok = platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip) && ok; };
+    const auto landed = [&](size_t blob, bool success) {
+        Progress& b = progress_[blob];
+        b.ok = b.ok && success;
+        ok = ok && success;
+        if (--b.pending == 0) complete(blobs[blob], b.ok);
+    };
+    const auto by_cache = [&](const Piece& p) { landed(p.blob, platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip)); };
     size_t next = 0;
     int in_flight = 0;
     int piece_of[kDepth] = {};
@@ -167,6 +215,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     for (const Copy& c : copies_) {
         std::memcpy(c.dst, c.src, (size_t) c.bytes);
         copied += c.bytes;
+        landed(c.blob, true);
     }
     from_cache_.fetch_add(copied, std::memory_order_relaxed);
     platform::Completion done[kDepth];
@@ -191,10 +240,14 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const Piece& p = pieces_[(size_t) piece_of[buf]];
             active[buf] = false;
             --in_flight;
-            if (done[c].ok && p.direct && done[c].bytes == p.length) { /* landed in the slot */ }
-            else if (done[c].ok && done[c].bytes >= p.skip + p.copy)
+            if (done[c].ok && p.direct && done[c].bytes == p.length) {
+                landed(p.blob, true);   // in its slot
+            } else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
                 std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
-            else by_cache(p);
+                landed(p.blob, true);
+            } else {
+                by_cache(p);
+            }
             submit(buf);
         }
     }
