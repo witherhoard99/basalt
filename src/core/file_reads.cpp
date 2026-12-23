@@ -59,8 +59,8 @@ void FileReads::start(const std::vector<Blob>& blobs) {
     {
         std::lock_guard<std::mutex> g(mu_);
         batch_ = blobs;
-        for (const Blob& b : batch_)
-            if (b.state) b.state->store(State::Pending, std::memory_order_relaxed);
+        for (const Blob& blob : batch_)
+            if (blob.state) blob.state->store(State::Pending, std::memory_order_relaxed);
         ready_ = true;
         done_ = false;
     }
@@ -90,7 +90,7 @@ bool FileReads::wait_one(const ReadState& state, std::string& err) {
 void FileReads::complete(const Blob& blob, bool ok) {
     if (!blob.state) return;
     {
-        std::lock_guard<std::mutex> g(mu_);
+        std::lock_guard<std::mutex> lock(mu_);
         blob.state->store(ok ? State::Ready : State::Failed, std::memory_order_release);
     }
     cv_.notify_all();
@@ -149,22 +149,24 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
 }
 
 // Each blob in aligned pieces; a landed piece's wanted bytes are copied to their place and its buffer takes the next piece.
-// A piece the unbuffered read fails goes through the file cache. A piece the file cache holds whole, where the blob names
-// a mapping of it (`cached`), is copied from the mapping while the reads are out instead: the same bytes, no disk read.
-// So is a blob the process holds itself (`held`). A blob is ready once all its pieces have landed.
+// A blob is ready only if all its pieces land.
+// A piece the unbuffered read fails goes through the file cache.
+// A piece the file cache holds whole, where the blob names a mapping of it (`cached`), is copied from the mapping while the
+// reads are out instead: the same bytes, no disk read. So is a blob the process holds itself (`held`).
 bool FileReads::read_direct(const std::vector<Blob>& blobs) {
+    struct Progress {
+        size_t pending = 0;
+        bool ok = true;
+    };
+    std::vector<Progress> progress(blobs.size());
     pieces_.clear();
     copies_.clear();
-    progress_.assign(blobs.size(), {});
     for (size_t i = 0; i < blobs.size(); ++i) {
         const Blob& b = blobs[i];
-        if (b.bytes == 0) {
-            complete(b, true);
-            continue;
-        }
+        if (b.bytes == 0) { complete(b, true); continue; }
         if (b.held) {
             copies_.push_back({b.held, b.dst, b.bytes, i});
-            ++progress_[i].pending;
+            ++progress[i].pending;
             continue;
         }
         const uint64_t end = b.off + b.bytes;
@@ -172,19 +174,20 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = b.dst + (lo - b.off);
-            ++progress_[i].pending;
             if (b.cached && platform::pages_resident(b.cached + (lo - b.off), hi - lo)) {
                 copies_.push_back({b.cached + (lo - b.off), dst, hi - lo, i});
+                ++progress[i].pending;
                 continue;
             }
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
             const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
             pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, i});
+            ++progress[i].pending;
         }
     }
     bool ok = true;
     const auto landed = [&](size_t blob, bool success) {
-        Progress& b = progress_[blob];
+        Progress& b = progress[blob];
         b.ok = b.ok && success;
         ok = ok && success;
         if (--b.pending == 0) complete(blobs[blob], b.ok);
@@ -240,14 +243,12 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const Piece& p = pieces_[(size_t) piece_of[buf]];
             active[buf] = false;
             --in_flight;
-            if (done[c].ok && p.direct && done[c].bytes == p.length) {
-                landed(p.blob, true);   // in its slot
-            } else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
+            if (done[c].ok && p.direct && done[c].bytes == p.length) landed(p.blob, true);
+            else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
                 std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
                 landed(p.blob, true);
-            } else {
-                by_cache(p);
             }
+            else by_cache(p);
             submit(buf);
         }
     }

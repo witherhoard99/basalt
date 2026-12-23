@@ -29,16 +29,16 @@ public:
     enum class State : uint8_t { Pending, Ready, Failed };
     using ReadState = std::atomic<State>;
 
-    /// `bytes` of the file at `off` go to `dst`. `cached`, when set, is where a mapping of the same file holds those
-    /// bytes: each piece whose pages are all in memory (platform::pages_resident) is copied from it instead of read.
-    /// `held`, when set, is memory of the process's own with those bytes: the blob is copied from it and nothing is read.
-    /// An optional `state` is published once every piece of the blob has landed, or one could not be read.
+    /// `bytes` of the file at `off` go to `dst`. An optional state is published after every piece of the blob lands.
+    /// `cached`, when set, is where a mapping of the same file holds those bytes: each piece whose pages are all in memory
+    /// (platform::pages_resident) is copied from it instead of read. `held`, when set, is memory of the process's own with
+    /// those bytes: the blob is copied from it and nothing is read.
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
+        ReadState* state = nullptr;
         const uint8_t* cached = nullptr;
         const uint8_t* held = nullptr;
-        ReadState* state = nullptr;
     };
 
     FileReads() = default;
@@ -61,15 +61,13 @@ public:
     /// back. Set before the first `start`.
     void set_give_back(bool on) { give_back_ = on; }
 
-    /// Starts reading `blobs` (the previous batch was waited for). Until `wait` their destinations stay untouched by the
-    /// caller, and their sources and states stay as they are. A destination may be read earlier, once its blob's state is
-    /// Ready (acquire).
+    /// Starts reading `blobs` (the previous batch was waited for). The destinations, sources and states stay alive until
+    /// `wait`. A caller may consume a destination earlier once its state is Ready (acquire).
     void start(const std::vector<Blob>& blobs);
     bool busy() const { return started_; }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
-    /// The blob of the current batch with this state has landed; false (with `err`) when it could not be read. The batch
-    /// still needs its `wait`.
+    /// Wait until this blob has landed; false if any of its pieces could not be read. Still call `wait` to drain the batch.
     bool wait_one(const ReadState& state, std::string& err);
     /// The bytes the batches so far landed, and of those the bytes copied from memory (`cached`, `held`).
     uint64_t bytes_landed() const { return landed_.load(std::memory_order_relaxed); }
@@ -88,17 +86,13 @@ private:
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
         bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
-        size_t blob = 0;          ///< the blob of the batch it belongs to
+        size_t blob = 0;
     };
     struct Copy {                 ///< a piece the file cache holds, copied from the mapping, or a held blob
         const uint8_t* src = nullptr;
         uint8_t* dst = nullptr;
         uint64_t bytes = 0;
         size_t blob = 0;
-    };
-    struct Progress {             ///< a blob's pieces still out, and whether every one so far landed
-        size_t pending = 0;
-        bool ok = true;
     };
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
@@ -111,7 +105,6 @@ private:
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
     std::vector<Piece> pieces_;
     std::vector<Copy> copies_;
-    std::vector<Progress> progress_;
     std::atomic<uint64_t> landed_{0}, from_cache_{0};
     std::thread thread_;
     std::mutex mu_;

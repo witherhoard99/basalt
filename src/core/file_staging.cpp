@@ -73,7 +73,7 @@ bool FileStaging::copy(const std::vector<Copy>& to, cudaStream_t s, int card, st
                 err = "an expert read from the pack is larger than its pinned buffer slot";
                 return false;
             }
-            blobs_.push_back({to[b0 + i].off, to[b0 + i].bytes, host_[h] + stride_ * i, to[b0 + i].cached});
+            blobs_.push_back({to[b0 + i].off, to[b0 + i].bytes, host_[h] + stride_ * i, nullptr, to[b0 + i].cached});
         }
         reads_.start(blobs_);
         if (!reads_.wait(err)) return false;

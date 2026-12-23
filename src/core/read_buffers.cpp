@@ -82,7 +82,7 @@ void ReadBuffers::round() {
             c.state.store(FileReads::State::Pending, std::memory_order_relaxed);
             take(i, b);
             bytes_read_ += want_[i].bytes;
-            blobs_.push_back({want_[i].off, want_[i].bytes, at(b), nullptr, nullptr, &c.state});
+            blobs_.push_back({want_[i].off, want_[i].bytes, at(b), &c.state});
         }
     }
     if (!blobs_.empty()) reads_.start(blobs_);

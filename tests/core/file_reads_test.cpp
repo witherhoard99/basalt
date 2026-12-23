@@ -70,25 +70,23 @@ int main() {
     CHECK(std::memcmp(again.data(), data.data() + 10, 5000) == 0);
     CHECK(reads.wait(err));   // nothing out: returns at once
 
-    // a state belongs to one whole blob: one of several pieces that cannot be read fails alone, the others are ready with
-    // their bytes, the batch's wait reports it, and the next batch uses the state again
-    {
-        FileReads::ReadState good_state{}, bad_state{}, empty_state{};
-        std::vector<uint8_t> short_blob((2u << 20) + 1), good_blob((2u << 20) + 1);
-        reads.start({{1, good_blob.size(), good_blob.data(), nullptr, nullptr, &good_state},
-                     {kBytes - (2u << 20), short_blob.size(), short_blob.data(), nullptr, nullptr, &bad_state},
-                     {0, 0, nullptr, nullptr, nullptr, &empty_state}});
-        CHECK(reads.wait_one(empty_state, err));
-        CHECK(reads.wait_one(good_state, err));
-        CHECK(std::memcmp(good_blob.data(), data.data() + 1, good_blob.size()) == 0);
-        CHECK(!reads.wait_one(bad_state, err));
-        CHECK(bad_state.load() == FileReads::State::Failed);
-        CHECK(!reads.wait(err));
-        reads.start({{10, again.size(), again.data(), nullptr, nullptr, &bad_state}});
-        CHECK(reads.wait_one(bad_state, err));
-        CHECK(std::memcmp(again.data(), data.data() + 10, again.size()) == 0);
-        CHECK(reads.wait(err));
-    }
+    // Each state belongs to one entire blob. A multi-piece short read fails without poisoning a successful sibling.
+    FileReads::ReadState good_state{}, bad_state{}, empty_state{};
+    std::vector<uint8_t> short_blob((2u << 20) + 1), good_blob((2u << 20) + 1);
+    reads.start({{1, good_blob.size(), good_blob.data(), &good_state},
+                 {kBytes - (2u << 20), short_blob.size(), short_blob.data(), &bad_state},
+                 {0, 0, nullptr, &empty_state}});
+    CHECK(reads.wait_one(empty_state, err));
+    CHECK(reads.wait_one(good_state, err));
+    CHECK(std::memcmp(good_blob.data(), data.data() + 1, good_blob.size()) == 0);
+    CHECK(!reads.wait_one(bad_state, err));
+    CHECK(bad_state.load() == FileReads::State::Failed);
+    CHECK(!reads.wait(err));
+    reads.start({{10, again.size(), again.data(), &bad_state}});
+    CHECK(reads.wait_one(bad_state, err));
+    CHECK(bad_state.load() == FileReads::State::Ready);
+    CHECK(reads.wait(err));
+    CHECK(std::memcmp(again.data(), data.data() + 10, again.size()) == 0);
     // `held`: copied whole from the process's own memory, whatever the file has there, with nothing read, and left alone by
     // the give-back; a blob beside it is read as ever
     {
@@ -100,7 +98,7 @@ int main() {
         for (uint8_t& b : own) b = (uint8_t) rng();
         const std::vector<uint8_t> before = own;
         FileReads::ReadState own_state{}, beside_state{};
-        h.start({{off, len, got.data(), nullptr, own.data(), &own_state}, {off, len, beside.data(), nullptr, nullptr, &beside_state}});
+        h.start({{off, len, got.data(), &own_state, nullptr, own.data()}, {off, len, beside.data(), &beside_state}});
         CHECK(h.wait_one(own_state, err));
         CHECK(std::memcmp(got.data(), before.data(), len) == 0);
         CHECK(h.wait_one(beside_state, err));
@@ -118,7 +116,7 @@ int main() {
         {
             FileReads gone;
             CHECK(gone.open(path, fd, err));
-            gone.start({{77, late.size(), late.data(), nullptr, nullptr, &late_state}});
+            gone.start({{77, late.size(), late.data(), &late_state}});
         }
         CHECK(late_state.load() == FileReads::State::Ready);
         CHECK(std::memcmp(late.data(), data.data() + 77, late.size()) == 0);
@@ -150,7 +148,7 @@ int main() {
         std::vector<uint8_t> got(len, 0);
         const uint64_t landed = reads.bytes_landed(), from_cache = reads.bytes_from_cache();
         const bool copies = reads.unbuffered() && basalt::platform::pages_resident(other.data(), len);
-        reads.start({{off, len, got.data(), other.data()}});
+        reads.start({{off, len, got.data(), nullptr, other.data()}});
         CHECK(reads.wait(err));
         CHECK(reads.bytes_landed() == landed + len);
         CHECK(std::memcmp(got.data(), copies ? other.data() : data.data() + off, len) == 0);
@@ -170,7 +168,7 @@ int main() {
         } else if (hole) {
             std::vector<uint8_t> got2(len, 0);
             const uint64_t fc = reads.bytes_from_cache();
-            reads.start({{off, len, got2.data(), hole->data() + 123}});
+            reads.start({{off, len, got2.data(), nullptr, hole->data() + 123}});
             CHECK(reads.wait(err));
             CHECK(std::memcmp(got2.data(), data.data() + off, len) == 0);
             CHECK(reads.bytes_from_cache() == fc);
@@ -206,7 +204,7 @@ int main() {
             CHECK(g.open(gpath, gfd, err));
             g.set_give_back(give);
             std::vector<uint8_t> got(glen, 0xff);
-            g.start({{goff, glen, got.data(), at}});
+            g.start({{goff, glen, got.data(), nullptr, at}});
             CHECK(g.wait(err));
             g.start({});   // one batch after another: this one ends after the last one gave its pages back
             CHECK(g.wait(err));
@@ -252,9 +250,8 @@ int main() {
     }
     // a direct candidate past the end of the file fails the batch, and the next batch works again
     uint8_t* past_al = (uint8_t*) basalt::platform::alloc_aligned(8192, 4096);
-    FileReads::ReadState past_state{};
-    areads.start({{kABytes - 4096, 8192, past_al, nullptr, nullptr, &past_state}});
-    CHECK(!areads.wait_one(past_state, err));
+    areads.start({{kABytes - 4096, 8192, past_al, &bad_state}});
+    CHECK(!areads.wait_one(bad_state, err));
     CHECK(!areads.wait(err));
     basalt::platform::free_aligned(past_al);
     uint8_t* again_al = (uint8_t*) basalt::platform::alloc_aligned(4096, 4096);
