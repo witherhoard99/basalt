@@ -36,6 +36,7 @@ FileReads::~FileReads() {
 
 bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere) {
     fd_ = fd;
+    ask_residency_ = platform::residency_visible(fd);
     std::string why;
     if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
         stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
@@ -174,7 +175,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = b.dst + (lo - b.off);
-            if (b.cached && platform::pages_resident(b.cached + (lo - b.off), hi - lo)) {
+            if (b.cached && ask_residency_ && platform::pages_resident(b.cached + (lo - b.off), hi - lo)) {
                 copies_.push_back({b.cached + (lo - b.off), dst, hi - lo, i});
                 ++progress[i].pending;
                 continue;

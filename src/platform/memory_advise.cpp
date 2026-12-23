@@ -70,6 +70,11 @@ bool pages_resident(const void* p, uint64_t bytes) {
     (void) p; (void) bytes;
     return false;
 }
+
+bool residency_visible(int fd) {
+    (void) fd;
+    return false;
+}
 #else
 namespace {
 constexpr uint64_t kAdviseStep = 128ull << 10;
@@ -110,6 +115,11 @@ bool pages_resident(const void* p, uint64_t bytes) {
         at += n * pg;
     }
     return true;
+}
+
+bool residency_visible(int fd) {
+    struct stat st {};
+    return fstat(fd, &st) == 0 && (st.st_uid == geteuid() || geteuid() == 0);
 }
 #endif
 

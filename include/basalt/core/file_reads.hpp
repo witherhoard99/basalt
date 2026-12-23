@@ -31,8 +31,8 @@ public:
 
     /// `bytes` of the file at `off` go to `dst`. An optional state is published after every piece of the blob lands.
     /// `cached`, when set, is where a mapping of the same file holds those bytes: each piece whose pages are all in memory
-    /// (platform::pages_resident) is copied from it instead of read. `held`, when set, is memory of the process's own with
-    /// those bytes: the blob is copied from it and nothing is read.
+    /// (platform::pages_resident, asked where residency_visible) is copied from it instead of read. `held`, when set, is
+    /// memory of the process's own with those bytes: the blob is copied from it and nothing is read.
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
@@ -112,6 +112,7 @@ private:
     std::vector<Blob> batch_;
     std::vector<Blob> landed_blobs_;   ///< the reader's copy of a landed batch, for give_back after the caller is told
     bool give_back_ = false;
+    bool ask_residency_ = false;       ///< pages_resident can be believed for this file
     bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
     bool started_ = false;        ///< caller side: a batch is out
 };

@@ -64,6 +64,13 @@ int resident_cases() {
     }
     const int fd = ::open(path.c_str(), O_RDONLY);
     void* fv = MAP_FAILED;
+    // the kernel answers for a file of our own, and not for one only another user may write
+    expect("residency_visible: our own file", residency_visible(fd), true);
+    expect("residency_visible: no file", residency_visible(-1), false);
+    if (const int other = ::open("/proc/version", O_RDONLY); other >= 0) {
+        expect("residency_visible: root's file", residency_visible(other), geteuid() == 0);
+        ::close(other);
+    }
     if (fd >= 0) {
         (void) fdatasync(fd);
         (void) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);

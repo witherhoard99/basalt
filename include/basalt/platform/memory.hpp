@@ -606,5 +606,8 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
 /// such query for a mapped view, and a caller then reads the range the way it would without asking. A snapshot, not a
 /// hold: a page can leave right after, and a read of it then still returns its bytes, only from the disk.
 bool pages_resident(const void* p, uint64_t bytes);
+/// Whether pages_resident tells the truth about a mapping of the open file `fd`. Linux answers only a process that owns the
+/// file (or root) for certain; to one that may not write the file either, it calls every page resident. Windows: false.
+bool residency_visible(int fd);
 
 }  // namespace basalt::platform

@@ -490,7 +490,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
                           (unsigned long long) (untouched >> 20));
     // The experts only the pack holds go through pinned buffers in batches. If those cannot open, they are copied from the
-    // pack's mapping as before: the same bytes, only slower.
+    // pack's mapping: the same bytes, only slower.
     file_reads_ = false;
     if (from_pack > 0) {
         std::string why;

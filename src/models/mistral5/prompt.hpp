@@ -218,7 +218,7 @@ private:
     // The experts only the pack holds: read in batches of kFileExperts into two pinned buffers, one filling while the other's
     // copies to the staging run, instead of copying from the pack's mapping (a page fault at a time). The buffers are
     // pinned at the first prompt that has such experts and kept for the session. Without them (the pinned buffers or the
-    // reader cannot open, or a read failed), those experts are copied from the mapping as before: the same bytes.
+    // reader cannot open, or a read failed), those experts are copied from the mapping: the same bytes.
     static constexpr int kFileExperts = 16;
     core::FileStaging pack_reads_;
     std::vector<core::FileStaging::Copy> file_copies_;
