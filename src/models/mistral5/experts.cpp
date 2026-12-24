@@ -162,7 +162,6 @@ struct TierExperts::Impl {
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         std::string err;
         if (!jobs.run(*tier->pool(), f, err)) fail(err);
-        if (layer >= learn_layers) jobs.release();   // the drafter's choices refill nothing
         for (size_t c = 0; peer_on && c < ps.size(); ++c)
             if (peer_ran[c] && !ps[c]->finish(out_m, err)) fail("the second card: " + err);
     }
@@ -464,6 +463,7 @@ bool TierExperts::all_on_card() const { return impl_->residency.all_on_card; }
 bool TierExperts::draft_ram_step0() const {
     const Impl& p = *impl_;
     if (!p.off || p.residency.all_on_card || p.tier->peer() != nullptr) return false;
+    if (p.from_file) return false;   // the wait would be for the disk, longer than the better drafts save
     if (p.n_layers != p.learn_layers + 1 || p.n_expert <= 0) return false;
     if (p.sm_count <= 0 || p.sm_count > kDraftRamMaxSms) return false;
     return p.mtp_on_card * 4 < p.n_expert * 3;
