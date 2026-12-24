@@ -135,6 +135,26 @@ int main() {
         check(!jobs.run(pool, f, err) && !err.empty(), "a visit whose read fails says so");
         check(visit(jobs, 4, 7, true, ran) == 0 && ran, "and the next visit is right");
     }
+    {   // a drafter's visits leave a window's buffers alone: every expert of the window stays in memory for its refill
+        ReadBuffers from;
+        check(from.open(path, fd, f.bytes, 4, err), "the read buffers open");
+        VisitJobs jobs;
+        jobs.reserve(kPairs, kExperts, &from);
+        const auto one = [&](int e) {
+            jobs.clear();
+            jobs.add_file(e, at(e), acts.data(), out.data());
+            return jobs.run(pool, f, err);
+        };
+        bool all = true;
+        for (const int e : {0, 1}) {
+            all = one(e) && all;
+            jobs.release();
+        }
+        for (const int e : {2, 3, 4, 5}) all = one(e) && all;
+        const uint64_t read = from.bytes_read();
+        for (const int e : {2, 3, 4, 5}) all = one(e) && all;
+        check(all && from.bytes_read() == read, "a released visit's buffers are the first to be taken");
+    }
     if (fd >= 0) basalt::platform::close_fd(fd);
     std::remove(path.c_str());
     std::printf("mistral5_experts_jobs_test: %s\n", g_fail ? "FAILED" : "ok");

@@ -83,6 +83,12 @@ public:
         }, err);
     }
 
+    /// The visit's file experts are needed no more: for a visit no refill of the RAM tier follows, whose buffers would
+    /// otherwise wait for one.
+    void release() {
+        for (int i = 0; i < n_want_; ++i) from_file_->release(want_[(size_t) i].off);
+    }
+
 private:
     static void put(kernels::cpu::ExpertJobMulti& job, const void* act, float* out) {
         job.nact[job.nt] = act;

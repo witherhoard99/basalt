@@ -162,6 +162,7 @@ struct TierExperts::Impl {
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         std::string err;
         if (!jobs.run(*tier->pool(), f, err)) fail(err);
+        if (layer >= learn_layers) jobs.release();   // the drafter's choices refill nothing
         for (size_t c = 0; peer_on && c < ps.size(); ++c)
             if (peer_ran[c] && !ps[c]->finish(out_m, err)) fail("the second card: " + err);
     }

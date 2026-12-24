@@ -97,9 +97,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   read from the disk again. The 320 buffers (up to about 1 GB for Nano, taken as they are first used, on
   top of `--resident-budget-gib`) hold the file experts of an ordinary window; a window with more computes them in
   rounds, and the ones that lost their buffer are read again for the RAM tier. With no expert in the file there are
-  no buffers. With experts in the file, an expert read from it first takes the RAM place of one the card also holds a
-  copy of, so the two tiers drift towards holding different experts; a prompt that closes the copies first moves the
-  most used ones that only the card holds into RAM.
+  no buffers. The drafter's own experts only pass through them: they take no place in the RAM tier. With experts in
+  the file, an expert read from it first takes the RAM place of one the card also holds a copy of, so the two tiers
+  drift towards holding different experts; a prompt that closes the copies first moves the most used ones that only
+  the card holds into RAM.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. Experts only the pack holds (the file tier) are read from it in batches of
