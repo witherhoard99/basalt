@@ -3,7 +3,7 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied into two alternating staging buffers: from the RAM tier, or, for those only the
+// card's from the tier, the others copied into one or two staging buffers: from the RAM tier, or, for those only the
 // pack holds, read from the pack into pinned buffers first (core::FileStaging). The squared ReLU of the MLPs
 // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
@@ -105,7 +105,8 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
-    bool restore_tier(cudaStream_t st, std::string& err);
+    /// A nested loan restores only the arena mapped when that specific operation began.
+    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
     bool began() const { return began_; }
     /// A decode window moved experts between their places: the next begin opens again, from where they are now.
     void experts_moved() { moved_ = began_; }
@@ -117,12 +118,14 @@ public:
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Prepare the staging buffers for a pass.
     void start(cudaStream_t st);
-    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes().
-    void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes(); `planes`: where x is
+    /// rounded to, in place of the path's own choice.
+    void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes = nullptr);
     /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
     void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
     void* input_planes() { return out_act_; }
+    void* hidden_planes() { return eb_.xq_h; }   ///< an MLP's or the experts' hidden rows; free before the up product
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
@@ -134,7 +137,7 @@ public:
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
-    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
+    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the next layer using that bank.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
@@ -147,7 +150,7 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
-    size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -158,6 +161,8 @@ private:
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
+    int banks_ = 2;
+    int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     bool moved_ = false;                // experts moved since the open (experts_moved)
     int rows_ = 0;                      // the open buffers' rows
