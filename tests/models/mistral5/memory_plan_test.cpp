@@ -101,11 +101,11 @@ int main() {
         ask.host_available = available;
         basalt::model::MemoryPlan p;
         basalt::models::mistral5::plan_memory(ask, p);
-        // A spill here needs the 4 GiB floor (two full layers are smaller). Count the spare and its pins too.
+        // Automatic sizing keeps the 4 GiB floor (two full layers are smaller). Count the spare and its pins too.
         const uint64_t pinned = p.host.expert_bytes + unit;
         const uint64_t used = basalt::core::plan_reserve(basalt::platform::ram_reserve()) + pinned +
                               basalt::core::pin_tracking_bytes(pinned);
-        const bool cache_fits = ram + gpu + peer >= experts || used + basalt::core::kMinFileCacheBytes <= available;
+        const bool cache_fits = budget > 0 || ram + gpu + peer >= experts || used + basalt::core::kMinFileCacheBytes <= available;
         if (p.reason.empty() && p.why.empty() && p.cards.size() == (peer ? 2u : 1u) && p.cards[0].experts == gpu * layers &&
             (!peer || p.cards[1].experts == peer * layers) && p.host.expert_bytes == ram * unit &&
             p.host.experts == (experts - gpu - peer) * layers && cache_fits) return;
@@ -127,12 +127,13 @@ int main() {
     check(0, experts, 16, 448);
     check(30 * GiB, 344, 16, 448);
 
-    // Keep the file cache beside both reserves, pin tracking and one spare, even with a large cap.
+    // Automatic sizing keeps the file cache beside both reserves, pin tracking and one spare.
+    // An explicit resident budget uses what fits the cap and post-plan reserve without holding the file cache floor.
     available = 12 * GiB;
     check(0, 43, 86);
     check(GiB, 11, 86);
-    check(4 * GiB, 43, 86);   // 45 slots fit the cap alone
-    check(30 * GiB, 43, 86);
+    check(4 * GiB, 45, 86);
+    check(30 * GiB, 88, 86);
 
     // A second card holds another 86 experts per layer. The resident cap still applies to the remaining experts.
     ask.req.gpus.mode = basalt::program::GpuMode::Peer;
@@ -141,7 +142,7 @@ int main() {
     ask.cards.push_back({1, 1, 8 * GiB, 8 * GiB});
     check(0, 43, 86, 0, 86);
     check(GiB, 11, 86, 0, 86);
-    check(4 * GiB, 43, 86, 0, 86);
+    check(4 * GiB, 45, 86, 0, 86);
 
     // Host KV reports indexer-only device bytes per token and counts host-VMM KV bytes in host.pinned.
     {
