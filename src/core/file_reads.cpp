@@ -11,11 +11,12 @@
 namespace basalt::core {
 namespace {
 
-constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
-constexpr int kDepth = 32;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
-constexpr int kReaders = 8;              // threads issuing the reads
+constexpr uint32_t kPiece = 4u << 20;      // one aligned unbuffered read (fits a whole expert blob)
+constexpr uint32_t kStagePiece = 1u << 20; // one staged unaligned piece
+constexpr int kDepth = 64;                 // pieces in flight (NVMe QD64)
+constexpr int kReaders = 8;                // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
-constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
+constexpr size_t kStage = kStagePiece + kAlign;   // a staged piece and the alignment its ends round out to
 
 }  // namespace
 
@@ -38,13 +39,7 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, bool map
     fd_ = fd;
     ask_residency_ = platform::residency_visible(fd);
     std::string why;
-    if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
-        stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
-        if (stage_ == nullptr) {
-            err = "cannot allocate the file read buffers";
-            return false;
-        }
-    } else {
+    if (!direct_.open(path, why, kReaders, mapped_elsewhere)) {
         basalt::log::warn("basalt", "file experts read through the file cache: %s", why.c_str());
     }
     try {
@@ -171,19 +166,26 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             continue;
         }
         const uint64_t end = b.off + b.bytes;
-        for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
-            const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
+        const bool dst_aligned = (b.off % kAlign) == 0 && (reinterpret_cast<uintptr_t>(b.dst) % kAlign) == 0;
+        for (uint64_t at = b.off / kAlign * kAlign; at < end;) {
+            const uint64_t avail_hi = std::min(at + kPiece, end);
+            const uint64_t lo = std::max(at, b.off);
+            const bool whole_direct = dst_aligned && at == lo && (avail_hi % kAlign) == 0;
+            const uint64_t step = whole_direct ? kPiece : kStagePiece;
+            const uint64_t hi = std::min(at + step, end);
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = b.dst + (lo - b.off);
             if (b.cached && ask_residency_ && platform::pages_resident(b.cached + (lo - b.off), hi - lo)) {
                 copies_.push_back({b.cached + (lo - b.off), dst, hi - lo, i});
                 ++progress[i].pending;
+                at += step;
                 continue;
             }
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
             const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
             pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, i});
             ++progress[i].pending;
+            at += step;
         }
     }
     bool ok = true;
@@ -198,22 +200,48 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     int in_flight = 0;
     int piece_of[kDepth] = {};
     bool active[kDepth] = {};
+    std::vector<platform::ReadRequest> reqs;
+    std::vector<size_t> req_pieces;
+    reqs.reserve(kDepth);
+    req_pieces.reserve(kDepth);
     std::string err;
-    const auto submit = [&](int buf) {
+    const auto ensure_stage = [&]() {
+        if (stage_ != nullptr) return true;
+        stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+        return stage_ != nullptr;
+    };
+    const auto refill = [&]() {
         while (next < pieces_.size()) {
-            const size_t i = next++;
-            const Piece& pc = pieces_[i];
-            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
-            if (direct_.submit(pc.at, into, pc.length, (uint64_t) buf, err)) {
-                piece_of[buf] = (int) i;
+            reqs.clear();
+            req_pieces.clear();
+            for (int buf = 0; buf < kDepth && next < pieces_.size(); ++buf) {
+                if (active[buf]) continue;
+                while (next < pieces_.size()) {
+                    const size_t i = next++;
+                    const Piece& pc = pieces_[i];
+                    if (!pc.direct && !ensure_stage()) {
+                        by_cache(pc);
+                        continue;
+                    }
+                    uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+                    reqs.push_back(platform::ReadRequest{pc.at, into, pc.length, (uint64_t) buf});
+                    req_pieces.push_back(i);
+                    break;
+                }
+            }
+            if (reqs.empty()) return;
+            const size_t accepted = direct_.submit_batch(reqs.data(), reqs.size(), err);
+            for (size_t k = 0; k < accepted; ++k) {
+                const int buf = (int) reqs[k].tag;
+                piece_of[buf] = (int) req_pieces[k];
                 active[buf] = true;
                 ++in_flight;
-                return;
             }
-            by_cache(pieces_[i]);
+            for (size_t k = accepted; k < reqs.size(); ++k) by_cache(pieces_[req_pieces[k]]);
+            if (accepted > 0 || in_flight > 0) return;
         }
     };
-    for (int buf = 0; buf < kDepth; ++buf) submit(buf);
+    refill();
     // a page that left the cache since it was asked about faults back in here: slower, the same bytes
     uint64_t copied = 0;
     for (const Copy& c : copies_) {
@@ -250,8 +278,8 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
                 landed(p.blob, true);
             }
             else by_cache(p);
-            submit(buf);
         }
+        refill();
     }
     return ok;
 }

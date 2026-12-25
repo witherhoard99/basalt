@@ -45,10 +45,9 @@ void FileStaging::close() {
 }
 
 bool FileStaging::copy(const std::vector<Copy>& to, cudaStream_t s, int card, std::string& err) {
-    for (size_t b0 = 0; b0 < to.size(); b0 += (size_t) batch_) {
+    if (to.empty()) return true;
+    const auto start_batch = [&](size_t b0, int h) {
         const size_t n = std::min<size_t>((size_t) batch_, to.size() - b0);
-        const int h = next_;
-        next_ ^= 1;
         for (int c = 0; c < kCards; ++c) {   // the buffer's earlier copies have landed on either card
             if (!copied_[c][h]) continue;
             const cudaError_t se = cudaEventSynchronize(copied_[c][h]);
@@ -75,14 +74,32 @@ bool FileStaging::copy(const std::vector<Copy>& to, cudaStream_t s, int card, st
             }
             blobs_.push_back({to[b0 + i].off, to[b0 + i].bytes, host_[h] + stride_ * i, nullptr, to[b0 + i].cached});
         }
-        reads_.start(blobs_);
+        reads_.start(blobs_);   // FileReads::start copies blobs_ before returning
+        return true;
+    };
+
+    int h = next_;
+    if (!start_batch(0, h)) return false;
+    for (size_t b0 = 0; b0 < to.size(); b0 += (size_t) batch_) {
+        const size_t n = std::min<size_t>((size_t) batch_, to.size() - b0);
+        const size_t b_next = b0 + (size_t) batch_;
         if (!reads_.wait(err)) return false;
+        const int h_next = h ^ 1;
+        bool next_started = false;
+        if (b_next < to.size()) {
+            if (!start_batch(b_next, h_next)) return false;
+            next_started = true;
+        }
         for (size_t i = 0; i < n; ++i) {
             const cudaError_t ce = cudaMemcpyAsync(to[b0 + i].dst, host_[h] + stride_ * i, to[b0 + i].bytes,
                                                    cudaMemcpyHostToDevice, s);
             if (ce != cudaSuccess) {
                 cudaGetLastError();
                 cudaEventRecord(copied_[card][h], s);   // the copies already queued from the buffer are waited for
+                if (next_started) {
+                    std::string drain_err;
+                    reads_.wait(drain_err);
+                }
                 err = std::string("copying experts read from the pack failed: ") + cudaGetErrorString(ce);
                 return false;
             }
@@ -90,9 +107,15 @@ bool FileStaging::copy(const std::vector<Copy>& to, cudaStream_t s, int card, st
         const cudaError_t re = cudaEventRecord(copied_[card][h], s);
         if (re != cudaSuccess) {
             cudaGetLastError();
+            if (next_started) {
+                std::string drain_err;
+                reads_.wait(drain_err);
+            }
             err = std::string("recording pack-read copy event failed: ") + cudaGetErrorString(re);
             return false;
         }
+        h = h_next;
+        next_ = h;
     }
     return true;
 }
