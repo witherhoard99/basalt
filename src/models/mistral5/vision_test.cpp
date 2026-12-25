@@ -92,9 +92,12 @@ int main() {
         const bool ok_res = !ImageEncoder::can_pin_all(g, tight_res, 4 * kGiB) &&
                             ImageEncoder::staged_bytes(g, tight_res, 4 * kGiB) == ring;
 
-        const bool ok_pin = full > ring && ok_ample && ok_leaf && ok_res;
-        std::printf("%s pin budget: full=%.2f MiB ring=%.2f MiB ample=%d tight_leaf=%d tight_res=%d\n",
-                    ok_pin ? "ok" : "FAIL", full / 1048576.0, ring / 1048576.0, ok_ample, ok_leaf, ok_res);
+        const bool ok_spill = !ImageEncoder::can_pin_all(g, ample, 4 * kGiB, /*experts_spill=*/true) &&
+                              ImageEncoder::staged_bytes(g, ample, 4 * kGiB, /*experts_spill=*/true) == ring;
+
+        const bool ok_pin = full > ring && ok_ample && ok_leaf && ok_res && ok_spill;
+        std::printf("%s pin budget: full=%.2f MiB ring=%.2f MiB ample=%d tight_leaf=%d tight_res=%d spill=%d\n",
+                    ok_pin ? "ok" : "FAIL", full / 1048576.0, ring / 1048576.0, ok_ample, ok_leaf, ok_res, ok_spill);
         fail += !ok_pin;
     }
     return fail ? 1 : 0;

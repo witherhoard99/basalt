@@ -57,6 +57,19 @@ bool automatic_copies(const model::LoadRequest& req) {
            !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0;
 }
 
+bool experts_will_spill(const model::LoadRequest& req, const Geometry& g, const std::vector<ExpertLayer>& experts,
+                        uint64_t card_bytes, uint64_t ram_reserve, uint64_t host_pinned) {
+    if (req.mmap_experts || req.diag_tier_ram == 0) return true;
+    uint64_t experts_bytes = 0;
+    for (const ExpertLayer& e : experts) experts_bytes += (uint64_t) g.n_expert * e.blob_bytes;
+    if (req.resident_budget > 0 && req.resident_budget < experts_bytes) return true;
+    platform::HostMemory hm;
+    if (!platform::host_available_memory(hm)) return true;
+    const uint64_t off_card = experts_bytes > card_bytes ? experts_bytes - card_bytes : 0;
+    const uint64_t usable = platform::ram_usable(hm, core::plan_reserve(ram_reserve), /*page_locked=*/true);
+    return core::ram_tier_room(usable, host_pinned + ImageEncoder::staged_bytes_full(g), /*pinned=*/true) < off_card;
+}
+
 }  // namespace
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
@@ -538,7 +551,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
-        if (!vis_.stage(pack_, fd_, err, platform::ram_reserve())) return fail("vision: " + err);
+        size_t vis_free = 0, vis_total = 0;
+        basalt::core::gpu_mem_info(&vis_free, &vis_total);
+        uint64_t card_bytes = vis_free;
+        if (req.gpus.mode == program::GpuMode::Peer)
+            for (size_t i = 1; i < req.gpus.cards.size(); ++i) card_bytes += req.gpus.cards[i].free;
+        const uint64_t vis_res = platform::ram_reserve();
+        const uint64_t embd_pinned = embd_host_ ? (uint64_t) V * E * 2 : 0;
+        const bool will_spill = experts_will_spill(req, g, pack_.experts, card_bytes, vis_res, embd_pinned);
+        if (!vis_.stage(pack_, fd_, err, vis_res, nullptr, !will_spill)) return fail("vision: " + err);
         basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
     }

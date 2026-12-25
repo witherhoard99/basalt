@@ -36,6 +36,15 @@ constexpr uint64_t kPeerMainLess = 27ull << 20, kPeerCardBytes = 99ull << 20;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
+bool experts_will_spill(const model::LoadRequest& req, const Geometry& g, uint64_t experts_bytes, uint64_t card_bytes,
+                        const platform::HostMemory& hm, uint64_t ram_reserve, uint64_t host_pinned) {
+    if (req.mmap_experts || req.diag_tier_ram == 0) return true;
+    if (req.resident_budget > 0 && req.resident_budget < experts_bytes) return true;
+    const uint64_t off_card = experts_bytes > card_bytes ? experts_bytes - card_bytes : 0;
+    const uint64_t usable = platform::ram_usable(hm, core::plan_reserve(ram_reserve), /*page_locked=*/true);
+    return core::ram_tier_room(usable, host_pinned + ImageEncoder::staged_bytes_full(g), /*pinned=*/true) < off_card;
+}
+
 // The device bytes of plan()'s tensors, in plan()'s order: each one allocation. `missing` names the first tensor the pack lacks.
 struct Dense {
     const Pack& pk;
@@ -404,7 +413,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         } else {
             platform::HostMemory vis_hm;
             const bool have_hm = platform::host_available_memory(vis_hm);
-            p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
+            uint64_t card_bytes = c.free > d.bytes + adapters.dense ? c.free - d.bytes - adapters.dense : 0;
+            if (req.gpus.mode == program::GpuMode::Peer)
+                for (size_t i = 1; i < ask.cards.size(); ++i) card_bytes += ask.cards[i].free;
+            const uint64_t vis_res = platform::ram_reserve();
+            const bool will_spill = have_hm && experts_will_spill(req, g, p.experts_total_bytes, card_bytes, vis_hm,
+                                                                  vis_res, p.host.pinned);
+            p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, vis_res, will_spill)
                                      : ImageEncoder::staged_bytes_ring(g);
         }
     }
