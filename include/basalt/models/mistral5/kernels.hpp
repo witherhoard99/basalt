@@ -155,16 +155,19 @@ void peer_return(const PeerChain& c, const float* out, float* rows, const int32_
 /// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).
 /// With `peer_has` ([n_expert], non-zero: the peer card computes the expert, see PeerLink; not with `peer_only`) the pairs of
 /// those experts are neither rung nor published (their ids_m entries are -1): the host only sees the pairs the CPU computes.
+/// With `skip` ([n_expert], non-zero: the expert is left out) those pairs are neither rung nor published (ids_m is -1);
+/// `ram_only` sets mode bit 4 so the host thread skips file-only experts.
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
-              const uint8_t* peer_has = nullptr);
+              const uint8_t* peer_has = nullptr, const uint8_t* skip = nullptr, bool ram_only = false);
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; with
 /// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
-/// waited for by peer_wait, which the caller launches first). With
+/// waited for by peer_wait, which the caller launches first). With `skip` ([n_expert], non-zero: left out), those pairs
+/// write zeros into `out` without waiting on the bell. With
 /// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
-               size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+               size_t warm_bytes = 0, const PeerLink& link = PeerLink{}, const uint8_t* skip = nullptr);
 /// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
 /// to native_quantize_q8_1 followed by moe_plan.
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,

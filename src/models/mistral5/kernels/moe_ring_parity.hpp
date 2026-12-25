@@ -92,6 +92,64 @@ inline bool test_moe_ring() {
     publish(4, 5, R);
     ok &= cudaDeviceSynchronize() == cudaSuccess && ticket.load() == 65 && ring.load() == (1u | 3u << 8 | 4u << 16);
     ok &= std::equal(h->ids, h->ids + 4 * K, ids.data()) && std::equal(h->x, h->x + W, x.data());
+    // Skip + ram_only: Case A (mixed on-card + RAM + skipped) and Case B (all off-card skipped, zero doorbell ring).
+    {
+        constexpr int SR = 2, SP = SR * K;
+        std::vector<int32_t> sids(SP, 0);
+        // Row 0: only on-card (0) and skipped (2); Row 1: on-card (0), RAM (1), and skipped (2).
+        for (int j = 0; j < K; ++j) {
+            sids[(size_t) j] = (j % 2 == 0) ? 0 : 2;
+            sids[(size_t) (K + j)] = (j % 3 == 0) ? 0 : (j % 3 == 1) ? 1 : 2;
+        }
+        auto* dsids = dev(sids);
+        auto* dskip_a = dev<uint8_t>({0, 0, 1});
+        auto* dskip_b = dev<uint8_t>({0, 1, 1});
+        // Case A: rings with mode=5, masks skipped ids to -1, copies only row 1, merges RAM + zeros skipped.
+        h->bell = {};
+        cudaMemset(seq, 0, sizeof(uint32_t));
+        std::fill_n(h->x, SR * W, -2.f);
+        std::fill_n(h->ids, SP, -9);
+        moe_ring(dsids, SR, K, tab, dx, W, 7, d->x, d->ids, &d->bell, seq, nullptr, false, nullptr, dskip_a, true);
+        const auto end_a = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!ring.load(std::memory_order_acquire))
+            if (std::chrono::steady_clock::now() > end_a) throw std::runtime_error("moe_ring skip case A timed out");
+        ok &= ring.load() == (5u | 7u << 8 | (uint32_t) SR << 16);
+        ok &= ticket.load(std::memory_order_relaxed) == 1u;
+        for (int i = 0; i < SP; ++i) ok &= h->ids[i] == (sids[(size_t) i] == 2 ? -1 : sids[(size_t) i]);
+        for (int c = 0; c < W; ++c) ok &= h->x[c] == -2.f;
+        for (int c = 0; c < W; ++c) ok &= h->x[W + c] == x[(size_t) (W + c)];
+        ring.store(0, std::memory_order_relaxed);
+        std::copy_n(x.data(), SP * W, h->x);
+        done.store(1u, std::memory_order_release);
+        std::vector<float> want(SP * W, -3.f);
+        cudaMemcpy(out, want.data(), want.size() * sizeof(float), cudaMemcpyHostToDevice);
+        for (int p = 0; p < SP; ++p) {
+            if (sids[(size_t) p] == 2) std::fill_n(want.data() + (size_t) p * W, W, 0.f);
+            else if (sids[(size_t) p] == 1) std::copy_n(h->x + (size_t) p * W, W, want.data() + (size_t) p * W);
+        }
+        moe_merge(dsids, SR, K, tab, d->x, out, W, &d->bell, seq, nullptr, nullptr, 0, PeerLink{}, dskip_a);
+        auto got = host(out, want.size());
+        ok &= std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0;
+        // Case B: all off-card experts skipped -> no doorbell ring; merge zeros skipped slots without waiting on done.
+        // Exercise both W=768 (3 * kRingThreads fast path) and W2=64 (general loop), plus warming blocks.
+        for (int width : {W, 64}) {
+            h->bell = {};
+            std::atomic_ref<uint32_t>(h->bell.done).store(0u, std::memory_order_release);
+            cudaMemset(seq, 0, sizeof(uint32_t));
+            std::fill_n(h->ids, SP, -9);
+            moe_ring(dsids, SR, K, tab, dx, width, 9, d->x, d->ids, &d->bell, seq, nullptr, false, nullptr, dskip_b, true);
+            ok &= cudaDeviceSynchronize() == cudaSuccess && !ring.load() && !ticket.load();
+            ok &= h->ids[0] == -9;
+            std::vector<float> want_b((size_t) SP * width, -3.f);
+            cudaMemcpy(out, want_b.data(), want_b.size() * sizeof(float), cudaMemcpyHostToDevice);
+            for (int p = 0; p < SP; ++p)
+                if (sids[(size_t) p] != 0) std::fill_n(want_b.data() + (size_t) p * width, width, 0.f);
+            moe_merge(dsids, SR, K, tab, d->x, out, width, &d->bell, seq, nullptr, dx, 256, PeerLink{}, dskip_b);
+            auto got_b = host(out, want_b.size());
+            ok &= std::memcmp(got_b.data(), want_b.data(), want_b.size() * sizeof(float)) == 0;
+        }
+        cudaFree(dskip_b), cudaFree(dskip_a), cudaFree(dsids);
+    }
     cudaFree(out), cudaFree(seq), cudaFree(tab), cudaFree(di), cudaFree(dx), cudaFreeHost(h);
     // moe_plan_q8: bit-identical to native_quantize_q8_1 + moe_plan across 1..32 rows (incl. duplicate & off-card ids).
     {
