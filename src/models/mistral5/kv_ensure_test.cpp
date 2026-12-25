@@ -39,6 +39,22 @@ int main() {
         CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, 1) == kFloor);
     }
 
+    // Extension copy room beside homes (ext_prompt_room) counts alongside decode copies toward prompt_room,
+    // without lowering free_floor.
+    {
+        KvEnsureState st;
+        constexpr uint64_t kDecodeCopies = 930ull << 20;
+        constexpr uint64_t kExtRoom = 5700ull << 20;
+        constexpr uint64_t kSmallExtRoom = 2000ull << 20;
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, kExtRoom) == kFloor);
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, kDecodeCopies + kExtRoom) == kFloor);
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, kSmallExtRoom) == kFloor + kPrompt - kSmallExtRoom);
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, kDecodeCopies + kSmallExtRoom) ==
+              kFloor + kPrompt - (kDecodeCopies + kSmallExtRoom));
+        st.keep_prompt = false;
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, kSmallExtRoom) == kFloor);
+    }
+
     // Homes on card with no borrowable copies left: try shrink once to keep prompt_room, then drop prompt_room down to
     // free_floor() instead of refusing, and refuse only if free_floor() itself cannot be met.
     {

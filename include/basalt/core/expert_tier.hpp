@@ -276,6 +276,14 @@ public:
     bool keep_for_prompt(uint64_t bytes, uint64_t free_bytes);
     bool can_keep_for_prompt() const { return s_.keep_direct && direct_vram_ssd_ && ext_per_layer_ && homes_.main && !tier_failed_; }
     bool keeping_for_prompt() const { return !kept_direct_.empty(); }
+    /// Net VRAM bytes freed for a prompt when the extension copy arena closes: ext_.mapped_bytes() minus the extra
+    /// two-bank prompt staging for those ext_per_layer_ experts. Zero when frozen or no extension arena is open.
+    uint64_t ext_prompt_room() const {
+        if (frozen() || ext_per_layer_ <= 0 || fetch_scratch_max_blob_ == 0) return 0;
+        const int64_t mapped = ext_.mapped_bytes();
+        const uint64_t extra_stage = 2 * (uint64_t) ext_per_layer_ * fetch_scratch_max_blob_;
+        return mapped > 0 && (uint64_t) mapped > extra_stage ? (uint64_t) mapped - extra_stage : 0;
+    }
     void grow();
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
     void grow_start();
