@@ -385,9 +385,9 @@ struct TierExperts::Impl {
                 }
                 if (!tier->lookup(l, uniq.data(), nu, lk, e, from_file ? held.data() : nullptr)) return false;
                 if (from_file) loans->looked_up();
-                if (DecodePlan::has(log_copies, l))
+                if (!refill && DecodePlan::has(log_copies, l))
                     for (int i = 0; i < nu; ++i) copy_hits += lk.dev[i] == nullptr;
-                if (!copies.held(l)) tier->promote(l, lk);
+                if (refill || !copies.held(l)) tier->promote(l, lk);
                 if (have_kept)
                     tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
                 return true;
