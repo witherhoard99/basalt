@@ -53,8 +53,8 @@ constexpr int kTypeMxfp8 = 46;
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
 bool automatic_copies(const model::LoadRequest& req) {
-    return req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 && !req.resident_budget &&
-           !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0;
+    return req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 && !req.diag_tier_frozen &&
+           req.diag_tier_vram < 0 && req.diag_tier_ram < 0;
 }
 
 bool experts_will_spill(const model::LoadRequest& req, const Geometry& g, const std::vector<ExpertLayer>& experts,

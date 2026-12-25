@@ -27,6 +27,7 @@ class DecodeCopies {
     uint64_t bytes_ = 0;
     size_t sent_ = 0;
     bool pending_ = false;
+    bool allow_partial_ = false;
 
     bool start(core::ExpertTier& tier, std::string& err) {
         tier.settle();
@@ -42,7 +43,7 @@ class DecodeCopies {
         next.build(bytes_, kPad, room, [&](int layer, int expert) {
             const auto s = tier.locate(layer, expert);
             return DecodePlan::Source{s.dev != nullptr, s.dev ? nullptr : tier.pinned_blob(layer, expert)};
-        });
+        }, allow_partial_);
         if (!next.size) return true;
         if (!copy_ && cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
             err = "cannot create the decode copy stream";
@@ -73,11 +74,12 @@ public:
         if (data_) cudaFree(data_);
     }
 
-    void enable(uint64_t bytes) { bytes_ = bytes; }
+    void enable(uint64_t bytes, bool allow_partial = false) { bytes_ = bytes; allow_partial_ = allow_partial; }
     bool active() const { return data_ != nullptr; }
     uint64_t size() const { return plan_.size; }
     void new_request() { if (!active()) plan_.age = 0; }
     bool held(int l) const { return DecodePlan::has(plan_.reserved, l); }
+    bool copying(int l) const { return held(l) && !DecodePlan::has(ready(), l); }
     uint32_t ready() const { return plan_.ready; }
     const uint8_t* get(int l, int e) const {
         return DecodePlan::has(ready(), l) ? table_[l * DecodePlan::kExperts + e] : nullptr;

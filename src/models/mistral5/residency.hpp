@@ -33,7 +33,8 @@ struct DecodePlan {
     static bool has(uint32_t mask, int l) { return (unsigned) l < 32 && (mask & (1u << l)); }
 
     template<class Locate>
-    void build(uint64_t bytes, uint64_t pad, uint64_t room, Locate locate) {
+    void build(uint64_t bytes, uint64_t pad, uint64_t room, Locate locate, bool allow_partial = false) {
+        const uint64_t need = allow_partial ? bytes + pad : bytes;
         for (int l : {kDraft, 1, 2, 4, 0}) {
             const size_t first = copies.size();
             uint64_t end = size;
@@ -41,18 +42,28 @@ struct DecodePlan {
             for (int e = 0; e < kExperts; ++e) {
                 const Source src = locate(l, e);
                 if (src.resident) continue;
-                if (!src.pinned || room - end < bytes) { fits = false; break; }
+                if (!src.pinned) {
+                    if (allow_partial) continue;
+                    fits = false;
+                    break;
+                }
+                if (room < end || room - end < need) { fits = false; break; }
                 copies.push_back({l, e, src.pinned, end});
                 end += bytes;
             }
-            if (copies.size() == first && fits) continue;
-            if (!fits || room - end < pad) {
+            if (copies.size() == first) {
+                if (fits) continue;
+                if (allow_partial || l == kDraft) return;
+                continue;
+            }
+            if (!allow_partial && (!fits || room < end || room - end < pad)) {
                 copies.resize(first);
                 if (l == kDraft) return;
                 continue;
             }
             reserved |= 1u << l;
             size = end + pad;
+            if (allow_partial && !fits) return;
         }
     }
 

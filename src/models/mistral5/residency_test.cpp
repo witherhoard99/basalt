@@ -104,6 +104,39 @@ void test_decode_plan() {
     });
     check(p.size == layer && p.reserved == (1u << 2) && p.copies.size() == 2,
           "already resident draft, skip partly pinned layer without reserving it");
+
+    // Partial mode (spill tiers): skip unpinned file experts and pack up to budget with trailing pad.
+    p = {};
+    p.build(blob, pad, 2 * blob + pad + blob, [&](int l, int e) {
+        if (l == draft) return e == 0 ? DecodePlan::Source{true, nullptr}
+                                      : e == 1 ? DecodePlan::Source{false, nullptr}
+                                               : e <= 2 ? DecodePlan::Source{false, &ram}
+                                                        : DecodePlan::Source{true, nullptr};
+        return e < 3 ? DecodePlan::Source{false, &ram} : DecodePlan::Source{true, nullptr};
+    }, /*allow_partial=*/true);
+    check(p.reserved == ((1u << draft) | (1u << 1)) && p.copies.size() == 2 &&
+              p.copies[0].layer == draft && p.copies[0].expert == 2 &&
+              p.copies[1].layer == 1 && p.copies[1].expert == 0 &&
+              p.size == (blob + pad) + (blob + pad),
+          "allow_partial skips file experts, packs pinned draft then partial layer 1 within room");
+    p.publish(1);
+    check(p.ready == (1u << draft), "allow_partial publishes draft layer independently");
+    p.publish(2);
+    check(p.ready == p.reserved, "allow_partial publishes partial layer 1");
+
+    // Partial mode with no room for even one expert plus pad leaves the plan empty.
+    p = {};
+    p.build(blob, pad, blob + pad - 1, two_missing, /*allow_partial=*/true);
+    check(!p.reserved && !p.size && p.copies.empty(), "allow_partial requires room for one expert plus pad");
+
+    // Partial mode skips a draft layer with only file/resident experts and packs layer 1.
+    p = {};
+    p.build(blob, pad, layer, [&](int l, int e) {
+        if (l == draft) return e == 0 ? DecodePlan::Source{false, nullptr} : DecodePlan::Source{true, nullptr};
+        return two_missing(l, e);
+    }, /*allow_partial=*/true);
+    check(p.reserved == (1u << 1) && p.copies.size() == 2 && p.size == layer,
+          "allow_partial skips draft with no pinned experts and packs later layer");
 }
 
 }  // namespace
