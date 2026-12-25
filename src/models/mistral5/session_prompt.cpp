@@ -161,6 +161,8 @@ int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGri
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
+    constexpr int kFileCopiedFrom = 160;
+    if (m_.tier() && m_.tier()->file_homes() > 0) return kFileCopiedFrom;
     return m_.experts_off() ? kCopiedFrom : 2 * kRows;
 }
 
