@@ -329,6 +329,12 @@ struct TierExperts::Impl {
         int nu = 0;
         const int32_t* ids = nullptr;
         const size_t stride = log_stride(log_rows);
+        bool have_kept = false;
+        for (int r = 0; r < log_rows; ++r)
+            if (row_kept[(size_t) r]) {
+                have_kept = true;
+                break;
+            }
         const bool ok = learn_layers_ordered(
             learn_layers, layers_per_event, refill, wait_merge,
             [&](int l) {
@@ -336,7 +342,7 @@ struct TierExperts::Impl {
                 ids = h_log + (size_t) l * stride;
                 nu = 0;
                 for (int r = 0; r < log_rows; ++r) {
-                    if (!row_kept[(size_t) r]) continue;
+                    if (have_kept && !row_kept[(size_t) r]) continue;
                     const int32_t* row = ids + (size_t) r * k;
                     for (int j = 0; j < k; ++j) {
                         const int32_t e = row[j];
@@ -382,7 +388,8 @@ struct TierExperts::Impl {
                 if (DecodePlan::has(log_copies, l))
                     for (int i = 0; i < nu; ++i) copy_hits += lk.dev[i] == nullptr;
                 if (!copies.held(l)) tier->promote(l, lk);
-                tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
+                if (have_kept)
+                    tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
                 return true;
             },
             [&](std::string& e) {
