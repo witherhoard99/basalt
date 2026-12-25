@@ -263,6 +263,105 @@ int main() {
     areads.start({});
     CHECK(areads.wait(err));
 
+    // partial residency and coalesced aligned direct reads: probe per 1 MiB, keep cache credit for resident
+    // chunks even when one 4 KiB page in another chunk is evicted, and coalesce consecutive non-resident chunks
+    // up to 4 MiB into aligned direct reads (plus a trailing chunk beyond 4 MiB).
+    {
+        const std::string ppath = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_partial.bin";
+        constexpr size_t kPBytes = 5u << 20;
+        constexpr uint64_t kBlobLen = (3u << 20) + 196608;   // ~3.19 MiB, 4096-aligned
+        std::vector<uint8_t> pdata(kPBytes);
+        for (uint8_t& b : pdata) b = (uint8_t) rng();
+        {
+            std::FILE* f = std::fopen(ppath.c_str(), "wb");
+            CHECK(f && std::fwrite(pdata.data(), 1, pdata.size(), f) == pdata.size() &&
+                  std::fflush(f) == 0 && basalt::platform::sync_fd(basalt::platform::file_fd(f)));
+            if (f) std::fclose(f);
+        }
+        const int pfd = basalt::platform::open_fd_utf8(ppath);
+        std::optional<basalt::platform::MappedFile> pview = basalt::platform::MappedFile::open_ro(ppath, &err);
+        CHECK(pfd >= 0 && pview.has_value());
+        FileReads preads;
+        CHECK(preads.open(ppath, pfd, err, /*mapped_elsewhere=*/false));
+        uint8_t* pdst = (uint8_t*) basalt::platform::alloc_aligned(kPBytes, 4096);
+        CHECK(pdst != nullptr);
+        if (pfd >= 0 && pview && pdst) {
+            const uint8_t* base = pview->data();
+            unsigned touch = 0;
+            for (size_t i = 0; i < kPBytes; i += 4096) touch += base[i];
+            (void) touch;
+            const bool visible = preads.unbuffered() && basalt::platform::residency_visible(pfd) &&
+                                 basalt::platform::pages_resident(base, kPBytes);
+            if (!visible) {
+                std::printf("file_reads_test: no full residency visibility; partial residency case is SKIPPED\n");
+            } else {
+                const uint64_t page = basalt::platform::system_page_size() ? basalt::platform::system_page_size() : 4096;
+                // Evict a single page inside chunk 1 ([1 MiB, 2 MiB)); if large folios keep that page resident,
+                // evict chunk 1 whole so chunks 0, 2, 3 remain resident.
+                (void) basalt::platform::drop_mapped_view(base, kPBytes, (1u << 20) + page, page);
+                basalt::platform::advise_dontneed(pfd, (1u << 20) + page, page);
+                if (basalt::platform::pages_resident(base + (1u << 20), 1u << 20)) {
+                    (void) basalt::platform::drop_mapped_view(base, kPBytes, 1u << 20, 1u << 20);
+                    basalt::platform::advise_dontneed(pfd, 1u << 20, 1u << 20);
+                }
+                const bool c0 = basalt::platform::pages_resident(base, 1u << 20);
+                const bool c1 = basalt::platform::pages_resident(base + (1u << 20), 1u << 20);
+                const bool c2 = basalt::platform::pages_resident(base + (2u << 20), 1u << 20);
+                const bool c3 = basalt::platform::pages_resident(base + (3u << 20), kBlobLen - (3u << 20));
+                const bool chunk_state = c0 && !c1 && c2 && c3;
+                if (!chunk_state) {
+                    std::printf("file_reads_test: filesystem did not evict chunk 1 (%d %d %d %d); partial residency case is SKIPPED\n",
+                                c0, c1, c2, c3);
+                } else {
+                    std::memset(pdst, 0, kBlobLen);
+                    preads.start({{0, kBlobLen, pdst, nullptr, base}});
+                    CHECK(preads.wait(err));
+                    CHECK(std::memcmp(pdst, pdata.data(), kBlobLen) == 0);
+                    CHECK(preads.bytes_landed() == kBlobLen);
+                    CHECK(preads.bytes_from_cache() == kBlobLen - (1u << 20));
+
+                    // Drop chunks 0 and 1, keep chunks 2..4 resident: 2 MiB coalesced direct + 3 MiB coalesced copy.
+                    (void) basalt::platform::drop_mapped_view(base, kPBytes, 0, 2u << 20);
+                    basalt::platform::advise_dontneed(pfd, 0, 2u << 20);
+                    const bool split_state = !basalt::platform::pages_resident(base, 1u << 20) &&
+                                             !basalt::platform::pages_resident(base + (1u << 20), 1u << 20) &&
+                                             basalt::platform::pages_resident(base + (2u << 20), 3u << 20);
+                    if (split_state) {
+                        const uint64_t landed = preads.bytes_landed(), fc = preads.bytes_from_cache();
+                        std::memset(pdst, 0, kPBytes);
+                        preads.start({{0, kPBytes, pdst, nullptr, base}});
+                        CHECK(preads.wait(err));
+                        CHECK(std::memcmp(pdst, pdata.data(), kPBytes) == 0);
+                        CHECK(preads.bytes_landed() == landed + kPBytes);
+                        CHECK(preads.bytes_from_cache() == fc + (3u << 20));
+                    }
+
+                    // Drop all 5 MiB: 4 MiB coalesced direct + 1 MiB direct, zero cache credit.
+                    (void) basalt::platform::drop_mapped_view(base, kPBytes, 0, kPBytes);
+                    basalt::platform::advise_dontneed(pfd, 0, kPBytes);
+                    bool any_res = false;
+                    for (uint64_t off = 0; off < kPBytes; off += 1u << 20)
+                        any_res = any_res || basalt::platform::pages_resident(base + off, 1u << 20);
+                    if (!any_res) {
+                        const uint64_t landed = preads.bytes_landed(), fc = preads.bytes_from_cache();
+                        std::memset(pdst, 0, kPBytes);
+                        preads.start({{0, kPBytes, pdst, nullptr, base}});
+                        CHECK(preads.wait(err));
+                        CHECK(std::memcmp(pdst, pdata.data(), kPBytes) == 0);
+                        CHECK(preads.bytes_landed() == landed + kPBytes);
+                        CHECK(preads.bytes_from_cache() == fc);
+                    }
+                    std::printf("file_reads_test: partial residency ok (split=%s, full_evict=%s)\n",
+                                split_state ? "ok" : "SKIPPED", !any_res ? "ok" : "SKIPPED");
+                }
+            }
+        }
+        basalt::platform::free_aligned(pdst);
+        pview.reset();
+        if (pfd >= 0) basalt::platform::close_fd(pfd);
+        std::remove(ppath.c_str());
+    }
+
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());
     basalt::platform::close_fd(fd);

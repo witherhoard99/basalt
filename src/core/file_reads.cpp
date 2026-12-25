@@ -167,24 +167,41 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         }
         const uint64_t end = b.off + b.bytes;
         const bool dst_aligned = (b.off % kAlign) == 0 && (reinterpret_cast<uintptr_t>(b.dst) % kAlign) == 0;
+        const bool probe = b.cached && ask_residency_;
+        bool prev_copy = false;
+        bool prev_direct = false;
         for (uint64_t at = b.off / kAlign * kAlign; at < end;) {
             const uint64_t avail_hi = std::min(at + kPiece, end);
             const uint64_t lo = std::max(at, b.off);
-            const bool whole_direct = dst_aligned && at == lo && (avail_hi % kAlign) == 0;
+            const bool whole_direct = !probe && dst_aligned && at == lo && (avail_hi % kAlign) == 0;
             const uint64_t step = whole_direct ? kPiece : kStagePiece;
             const uint64_t hi = std::min(at + step, end);
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = b.dst + (lo - b.off);
-            if (b.cached && ask_residency_ && platform::pages_resident(b.cached + (lo - b.off), hi - lo)) {
-                copies_.push_back({b.cached + (lo - b.off), dst, hi - lo, i});
-                ++progress[i].pending;
+            if (probe && platform::pages_resident(b.cached + (lo - b.off), hi - lo)) {
+                if (prev_copy) {
+                    copies_.back().bytes += hi - lo;
+                } else {
+                    copies_.push_back({b.cached + (lo - b.off), dst, hi - lo, i});
+                    ++progress[i].pending;
+                }
+                prev_copy = true;
+                prev_direct = false;
                 at += step;
                 continue;
             }
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
             const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
-            pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, i});
-            ++progress[i].pending;
+            const uint32_t length = (uint32_t) (stop - at);
+            if (direct && prev_direct && pieces_.back().length + length <= kPiece) {
+                pieces_.back().length += length;
+                pieces_.back().copy += (uint32_t) (hi - lo);
+            } else {
+                pieces_.push_back({at, length, (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, i});
+                ++progress[i].pending;
+            }
+            prev_copy = false;
+            prev_direct = direct;
             at += step;
         }
     }
